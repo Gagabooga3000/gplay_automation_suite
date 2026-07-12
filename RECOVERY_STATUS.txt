@@ -1,0 +1,31 @@
+Статус восстановления Google Play Automation Suite
+Дата завершения: 2026-07-10
+
+ВОССТАНОВЛЕНО:
+- запускаемый Python GUI;
+- ui/theme.py, ui/dashboard.py, ui/automation.py, ui/automation_builder.py;
+- Node.js/Playwright-движок в src/;
+- Octo Local API start/stop/active;
+- строгие действия для разделов Google Play Console;
+- dry-run, конфигурационная проверка, повтор разделов и диагностика;
+- тесты на сохранённых HTML-страницах и снимках DOM;
+- run.bat и документация.
+
+ИСПОЛЬЗОВАНО ДЛЯ ВОССТАНОВЛЕНИЯ:
+- корневой app.py;
+- ранний исходный код из вложенной папки gplay_automation_suite_v0_2/;
+- 1147 файлов старых запусков в logs/;
+- запись ручного сценария: 220 PNG, events.jsonl и controls-snapshots.jsonl;
+- debug_consoles.html и debug_octo_integration.html.
+
+НЕ МОЖЕТ БЫТЬ ВОССТАНОВЛЕНО ИЗ ЛОГОВ:
+- оригинальные изображения Store Listing;
+- AAB-файлы;
+- данные с физически погибшего SSD, которых нет в текущей папке.
+
+ВАЖНО:
+- текущий automation_config.json содержит старые пути на диск E:. Перед Store Listing выберите файлы заново;
+- первый запуск выполняйте только в Dry-run;
+- для полного preflight должен быть запущен Octo Browser и профиль с debug_port.
+
+Рабочие исходники находятся в корне проекта. Вложенная одноимённая папка и app_backup.py — исторические материалы, а не точка запуска.

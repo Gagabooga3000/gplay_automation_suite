@@ -1,0 +1,94 @@
+{
+  "dryRun": true,
+  "developerId": "",
+  "appId": "",
+  "screenshots": true,
+  "actionScreenshots": false,
+  "stopOnError": true,
+  "sectionRetries": 2,
+  "sectionRetryDelayMs": 1200,
+  "confirmBeforeLegalSubmit": true,
+  "sections": {
+    "privacyPolicy": true,
+    "appAccess": true,
+    "ads": true,
+    "contentRating": true,
+    "targetAudience": true,
+    "dataSafety": true,
+    "governmentApps": true,
+    "financialFeatures": true,
+    "advertisingId": true,
+    "health": true,
+    "storeSettings": true,
+    "storeListing": true,
+    "releaseUpload": false,
+    "submitForReview": false
+  },
+  "privacyPolicy": {
+    "url": "https://example.com/privacy-policy"
+  },
+  "appAccess": {
+    "requiresLogin": false,
+    "username": "",
+    "password": "",
+    "instructions": ""
+  },
+  "ads": {
+    "containsAds": false
+  },
+  "contentRating": {
+    "email": "support@example.com",
+    "category": "All Other App Types",
+    "allAnswersNo": true,
+    "answers": {}
+  },
+  "targetAudience": {
+    "ageGroups": [
+      "18 and over"
+    ],
+    "appealsToChildren": false,
+    "restrictMinors": false
+  },
+  "governmentApps": {
+    "isGovernmentApp": false
+  },
+  "financialFeatures": {
+    "hasFinancialFeatures": false,
+    "selectedFeatures": []
+  },
+  "health": {
+    "hasHealthFeatures": false,
+    "selectedFeatures": []
+  },
+  "dataSafety": {
+    "skip": true
+  },
+  "advertisingId": {
+    "usesAdvertisingId": false
+  },
+  "storeSettings": {
+    "category": "Tools",
+    "contactEmail": "support@example.com",
+    "website": "",
+    "phone": ""
+  },
+  "storeListing": {
+    "appName": "",
+    "shortDescription": "",
+    "fullDescription": "",
+    "iconPath": "",
+    "featureGraphicPath": "",
+    "screenshots": [],
+    "phoneScreenshots": [],
+    "sevenInchScreenshots": [],
+    "tenInchScreenshots": []
+  },
+  "release": {
+    "track": "internal-testing",
+    "aabPath": "",
+    "releaseName": "",
+    "releaseNotes": "",
+    "submit": false,
+    "saveRelease": false
+  }
+}
