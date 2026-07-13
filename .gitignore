@@ -12,3 +12,5 @@ __pycache__/
 *.pyc
 .cursor/
 gplay_automation_suite_v0_2/
+2026-07-07_17-51-26_gplay-app-content-flow/
+data/statistics_cache.sqlite3

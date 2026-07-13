@@ -3,6 +3,7 @@ import json
 import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -28,6 +29,7 @@ from ui.automation import maximize_toplevel
 
 CONFIG_PATH = Path("site_config.json")
 LEGACY_CONFIG_PATH = Path("config.json")
+STATS_CACHE_PATH = Path("data") / "statistics_cache.sqlite3"
 APP_LINK_RE = re.compile(r"/store/apps/details\?id=([A-Za-z0-9._]+)")
 PROFILE_RE = re.compile(r"\b[A-Z0-9][A-Z0-9_-]*_[A-Z]{2}_\d{2}\.\d{2}\.\d{4}\.\d{2}\b")
 UUID_RE = re.compile(r"\b(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.IGNORECASE)
@@ -75,6 +77,13 @@ class CheckResult:
     details: str
     error: str = ""
     checked_at: str = ""
+
+
+@dataclass
+class StatisticsDataset:
+    records: list[dict[str, object]]
+    source: str
+    synced_at: str
 
 
 def now_timestamp() -> str:
@@ -310,7 +319,9 @@ def expand_table_records(session: requests.Session, page_html: str, page_url: st
     csrf = soup.select_one('meta[name="csrf-token"]')
     component = (
         soup.select_one('[wire\\:snapshot][wire\\:name*="ManageAppUploadConsoles"]')
+        or soup.select_one('[wire\\:snapshot][wire\\:name*="ManageWarehouseConsoles"]')
         or soup.select_one(".fi-resource-app-upload-consoles[wire\\:snapshot]")
+        or soup.select_one(".fi-resource-warehouse-consoles[wire\\:snapshot]")
     )
     script = soup.select_one("script[data-update-uri]")
 
@@ -679,7 +690,6 @@ def parse_upload_statistics_records(html_text: str) -> list[dict[str, object]]:
             continue
         id_cell = get_crm_table_cell(row, "id", 1)
         console_cell = get_crm_table_cell(row, "app_upload_console_link", 2)
-        console_cell = get_crm_table_cell(row, "app_upload_console_link", 2)
         status_cell = get_crm_table_cell(row, "app_upload_status", 4)
         dates_cell = get_crm_table_cell(row, "app_upload_dates", 7)
         geo_cell = get_crm_table_cell(row, "geo", 3)
@@ -737,8 +747,6 @@ def parse_warehouse_publications(html_text: str) -> list[dict[str, object]]:
         uploaded_on = parse_crm_upload_date(uploaded_at)
         geo_cell = get_crm_table_cell(row, "geo", 3)
         responsible_cell = get_crm_table_cell(row, "warehouse_responsible", 10)
-        if not uploaded_on:
-            continue
         published.append(
             {
                 "console_id": console_id,
@@ -774,8 +782,57 @@ def load_consoles_from_site() -> list[CheckTarget]:
     return targets
 
 
-def load_upload_statistics_from_site() -> list[dict[str, object]]:
-    """Load the complete table once; filtering and grouping happen locally in the UI."""
+def _save_statistics_cache(records: list[dict[str, object]]) -> str:
+    """Atomically replace the local statistics snapshot after a successful CRM sync."""
+    if not records:
+        raise RuntimeError("CRM вернула пустой набор статистики — кэш не перезаписан")
+    STATS_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    synced_at = now_timestamp()
+
+    def serialize(value):
+        return value.isoformat() if isinstance(value, date) else value
+
+    with sqlite3.connect(STATS_CACHE_PATH) as connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS statistics_snapshot (payload TEXT NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS statistics_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        connection.execute("DELETE FROM statistics_snapshot")
+        connection.executemany(
+            "INSERT INTO statistics_snapshot(payload) VALUES (?)",
+            [(json.dumps(record, ensure_ascii=False, default=serialize),) for record in records],
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO statistics_meta(key, value) VALUES ('synced_at', ?)",
+            (synced_at,),
+        )
+    return synced_at
+
+
+def _load_statistics_cache() -> StatisticsDataset | None:
+    if not STATS_CACHE_PATH.exists():
+        return None
+    try:
+        with sqlite3.connect(STATS_CACHE_PATH) as connection:
+            rows = connection.execute("SELECT payload FROM statistics_snapshot").fetchall()
+            synced = connection.execute(
+                "SELECT value FROM statistics_meta WHERE key = 'synced_at'"
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    records: list[dict[str, object]] = []
+    for (payload,) in rows:
+        record = json.loads(payload)
+        for key in ("uploaded_on", "moderation_on", "published_on"):
+            if record.get(key):
+                try:
+                    record[key] = date.fromisoformat(record[key])
+                except ValueError:
+                    record[key] = None
+        records.append(record)
+    return StatisticsDataset(records, "cache", synced[0] if synced else "неизвестно")
+
+
+def _fetch_upload_statistics_from_site() -> list[dict[str, object]]:
+    """Load current CRM and warehouse records in one authenticated session."""
     config = load_config()
     session = make_session()
     login_to_admin(session, config)
@@ -790,6 +847,20 @@ def load_upload_statistics_from_site() -> list[dict[str, object]]:
     warehouse_response.raise_for_status()
     warehouse_html = expand_table_records(session, warehouse_response.text, warehouse_response.url, per_page="500")
     return [*records, *parse_warehouse_publications(warehouse_html)]
+
+
+def load_upload_statistics_from_site() -> StatisticsDataset:
+    """Use a fresh CRM snapshot, falling back to the last successful local snapshot."""
+    try:
+        records = _fetch_upload_statistics_from_site()
+        return StatisticsDataset(records, "live", _save_statistics_cache(records))
+    except Exception as live_error:
+        cached = _load_statistics_cache()
+        if cached is not None and cached.records:
+            return cached
+        raise RuntimeError(
+            f"Не удалось загрузить статистику из CRM и локальный кэш ещё не создан: {live_error}"
+        ) from live_error
 
 
 def normalize_uuid(value: str) -> str:
@@ -1569,8 +1640,8 @@ class AppChecker(tk.Tk):
 
     def _statistics_worker(self) -> None:
         try:
-            records = load_upload_statistics_from_site()
-            self._queue.put(("statistics_done", records))
+            dataset = load_upload_statistics_from_site()
+            self._queue.put(("statistics_done", dataset))
         except Exception as error:
             self._queue.put(("error", str(error)))
 
@@ -1873,10 +1944,15 @@ class AppChecker(tk.Tk):
                 return
 
             if event == "statistics_done":
-                records = payload
+                dataset = payload
                 self.set_busy(False, "Готово")
-                self.quick_stat_label.configure(text=f"Статистика: {len(records)} записей с датой")
-                UploadStatisticsWindow(self, records)
+                source_text = (
+                    f"CRM синхронизирована: {dataset.synced_at}"
+                    if dataset.source == "live"
+                    else f"CRM недоступна — показан локальный снимок от {dataset.synced_at}"
+                )
+                self.quick_stat_label.configure(text=f"Статистика: {len(dataset.records)} записей · {source_text}")
+                UploadStatisticsWindow(self, dataset.records, source_text=source_text)
                 return
 
             if event == "check_result":

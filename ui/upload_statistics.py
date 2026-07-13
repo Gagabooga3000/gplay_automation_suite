@@ -29,14 +29,18 @@ def _week_start(value: date) -> date:
 class UploadStatisticsWindow(tk.Toplevel):
     """Fast, local aggregation view for the full CRM uploads table."""
 
-    def __init__(self, parent: tk.Misc, records: list[dict[str, object]]) -> None:
+    def __init__(self, parent: tk.Misc, records: list[dict[str, object]], *, source_text: str = "") -> None:
         super().__init__(parent)
         self.title("Статистика загрузок")
         self.geometry("1220x780")
         self.minsize(950, 650)
         self.configure(bg=StyleManager.BG_ROOT)
         self.transient(parent.winfo_toplevel())
-        all_records = [record for record in records if isinstance(record.get("uploaded_on"), date)]
+        all_records = [
+            record
+            for record in records
+            if isinstance(record.get("uploaded_on"), date) or record.get("source") == "warehouse"
+        ]
         self.records = [record for record in all_records if record.get("source", "upload") != "warehouse"]
         self.publications = [record for record in all_records if record.get("source") == "warehouse"]
         self._month_var = tk.StringVar()
@@ -52,7 +56,7 @@ class UploadStatisticsWindow(tk.Toplevel):
         ttk.Label(header, text="Статистика загрузок", style="Title.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(
             header,
-            text="Заливки берутся из CRM; публикации — только из склада по статусам «С прилой» и «Продано · с прилой».",
+            text=source_text or "Отправка в модерку берётся из CRM; публикации — только из склада по статусам «С прилой» и «Продано · с прилой».",
             style="Muted.TLabel",
         ).grid(row=1, column=0, sticky="w", pady=(4, 0))
 
@@ -67,10 +71,11 @@ class UploadStatisticsWindow(tk.Toplevel):
             root,
             [
                 ("uploaded", "Залито"),
+                ("moderation", "В модерку"),
                 ("banned", "В бане"),
                 ("published", "Опубликовано"),
-                ("ban_rate", "Доля банов"),
-                ("publish_rate", "Доля публикаций"),
+                ("ban_rate", "Баны / залито"),
+                ("publish_rate", "Публикации / в модерку"),
             ],
         )
         self.cards.grid(row=1, column=0, sticky="ew", pady=(0, 12))
@@ -103,28 +108,32 @@ class UploadStatisticsWindow(tk.Toplevel):
         notebook = ttk.Notebook(root)
         notebook.grid(row=5, column=0, sticky="nsew")
         self.monthly_tree = self._create_table(
-            notebook, "По месяцам", ("month", "uploaded", "banned", "published", "ban_rate"),
-            ("Месяц", "Залито", "Бан", "Опубликовано", "Доля банов"),
+            notebook, "По месяцам", ("month", "uploaded", "moderation", "banned", "published", "ban_rate"),
+            ("Месяц", "Залито", "В модерку", "Бан", "Опубликовано", "Доля банов"),
         )
         self.daily_tree = self._create_table(
-            notebook, "По дням", ("day", "uploaded", "banned", "published"),
-            ("Дата", "Залито", "Бан", "Опубликовано"),
+            notebook, "По дням", ("day", "uploaded", "moderation", "banned", "published"),
+            ("Дата", "Залито", "В модерку", "Бан", "Опубликовано"),
         )
         self.weekly_tree = self._create_table(
-            notebook, "По неделям", ("week", "uploaded", "banned", "published"),
-            ("Неделя с", "Залито", "Бан", "Опубликовано"),
+            notebook, "По неделям", ("week", "uploaded", "moderation", "banned", "published"),
+            ("Неделя с", "Залито", "В модерку", "Бан", "Опубликовано"),
         )
         self.status_tree = self._create_table(
             notebook, "Статусы", ("status", "count", "share"),
             ("Статус CRM", "Количество", "Доля"),
         )
         self.funnel_tree = self._create_table(
-            notebook, "Воронка", ("stage", "count", "conversion"),
-            ("Этап", "Приложений", "Доля от заливок"),
+            notebook, "Этапы", ("stage", "count", "conversion"),
+            ("Этап / источник", "Приложений", "Доля от отправленных в модерку"),
         )
         self.geo_tree = self._create_table(
             notebook, "GEO и ответственные", ("group", "uploaded", "banned", "published", "ban_rate"),
-            ("GEO / ответственный", "Залито", "Бан", "Опубликовано", "Доля банов"),
+            ("GEO / ответственный", "В модерку", "Бан", "Опубликовано", "Доля банов"),
+        )
+        self.geo_bans_tree = self._create_table(
+            notebook, "Баны по GEO", ("geo", "uploaded", "moderation", "banned", "ban_rate", "ban_share"),
+            ("GEO", "Залито", "В модерку", "Бан", "Бан-рейт", "Доля всех банов"),
         )
         self.problem_tree = self._create_table(
             notebook, "Требуют внимания", ("id", "geo", "status", "age", "reason"),
@@ -135,10 +144,13 @@ class UploadStatisticsWindow(tk.Toplevel):
         notebook.add(chart_frame, text="Динамика")
         chart_frame.rowconfigure(1, weight=1)
         chart_frame.columnconfigure(0, weight=1)
-        ttk.Label(chart_frame, text="Заливки / баны / публикации по дням выбранного периода", style="CardMuted.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        ttk.Label(chart_frame, text="Отправлено в модерку / баны / публикации по дням выбранного периода", style="CardMuted.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
         self.trend_canvas = tk.Canvas(chart_frame, bg=StyleManager.BG_CARD, highlightthickness=0)
         self.trend_canvas.grid(row=1, column=0, sticky="nsew")
-        self.trend_canvas.bind("<Configure>", lambda _event: self._draw_trend(self._selected_records()))
+        self.trend_canvas.bind(
+            "<Configure>",
+            lambda _event: self._draw_trend([*self._selected_records(), *self._selected_publications()]),
+        )
 
         self._set_months()
         self._render()
@@ -161,7 +173,13 @@ class UploadStatisticsWindow(tk.Toplevel):
         return tree
 
     def _set_months(self) -> None:
-        keys = sorted({_month_key(record["uploaded_on"]) for record in [*self.records, *self.publications]}, reverse=True)
+        keys = sorted(
+            {
+                *(_month_key(record["uploaded_on"]) for record in self.records),
+                *(_month_key(self._period_date(record)) for record in [*self.records, *self.publications] if self._period_date(record)),
+            },
+            reverse=True,
+        )
         options = ["Все месяцы", *[_month_title(key) for key in keys]]
         self._month_to_key = {title: key for title, key in zip(options[1:], keys)}
         self.month_picker.configure(values=options)
@@ -173,11 +191,24 @@ class UploadStatisticsWindow(tk.Toplevel):
 
     def _selected_records(self) -> list[dict[str, object]]:
         key = self._month_to_key.get(self._month_var.get())
+        return [record for record in self.records if self._period_date(record) and (not key or _month_key(self._period_date(record)) == key)]
+
+    def _selected_uploads(self) -> list[dict[str, object]]:
+        key = self._month_to_key.get(self._month_var.get())
         return [record for record in self.records if not key or _month_key(record["uploaded_on"]) == key]
 
     def _selected_publications(self) -> list[dict[str, object]]:
         key = self._month_to_key.get(self._month_var.get())
-        return [record for record in self.publications if not key or _month_key(record["uploaded_on"]) == key]
+        return [
+            record
+            for record in self.publications
+            if not key or (self._period_date(record) and _month_key(self._period_date(record)) == key)
+        ]
+
+    @staticmethod
+    def _period_date(record: dict[str, object]) -> date | None:
+        value = record.get("moderation_on") if record.get("source", "upload") != "warehouse" else record.get("uploaded_on")
+        return value if isinstance(value, date) else None
 
     @staticmethod
     def _replace(tree: ttk.Treeview, rows: list[tuple[object, ...]]) -> None:
@@ -203,7 +234,9 @@ class UploadStatisticsWindow(tk.Toplevel):
             return
         daily: dict[date, Counter] = defaultdict(Counter)
         for record in records:
-            daily[record["uploaded_on"]][self._classify(record)] += 1
+            period_date = self._period_date(record)
+            if period_date:
+                daily[period_date][self._classify(record)] += 1
         if not daily:
             canvas.create_text(width / 2, height / 2, text="Нет данных за выбранный период", fill=StyleManager.TEXT_MUTED, font=StyleManager.FONT)
             return
@@ -212,7 +245,7 @@ class UploadStatisticsWindow(tk.Toplevel):
         left, right, top, bottom = 40, width - 20, 20, height - 38
         canvas.create_line(left, bottom, right, bottom, fill=StyleManager.BORDER)
         canvas.create_line(left, top, left, bottom, fill=StyleManager.BORDER)
-        colors = (("Залито", StyleManager.STATUS_INFO, lambda counts: sum(counts.values()) - counts["Опубликовано"]), ("Бан", StyleManager.STATUS_ERR, lambda counts: counts["Бан"]), ("Опубликовано", StyleManager.STATUS_OK, lambda counts: counts["Опубликовано"]))
+        colors = (("В модерку", StyleManager.STATUS_INFO, lambda counts: sum(counts.values()) - counts["Опубликовано"]), ("Бан", StyleManager.STATUS_ERR, lambda counts: counts["Бан"]), ("Опубликовано", StyleManager.STATUS_OK, lambda counts: counts["Опубликовано"]))
         for name, color, getter in colors:
             points = []
             for index, (_, counts) in enumerate(values):
@@ -230,18 +263,20 @@ class UploadStatisticsWindow(tk.Toplevel):
 
     def _render(self) -> None:
         selected = self._selected_records()
+        selected_uploads = self._selected_uploads()
         selected_publications = self._selected_publications()
         outcomes = Counter(self._classify(record) for record in selected)
         total = len(selected)
-        banned = outcomes["Бан"]
+        banned = sum(self._classify(record) == "Бан" for record in selected_uploads)
         published = len(selected_publications)
         outcomes["Опубликовано"] = published
         self.cards.set_values(
             {
-                "uploaded": total,
+                "uploaded": len(selected_uploads),
+                "moderation": total,
                 "banned": banned,
                 "published": published,
-                "ban_rate": f"{banned / total:.0%}" if total else "—",
+                "ban_rate": f"{banned / len(selected_uploads):.0%}" if selected_uploads else "—",
                 "publish_rate": f"{published / total:.0%}" if total else "—",
             }
         )
@@ -249,64 +284,86 @@ class UploadStatisticsWindow(tk.Toplevel):
         self.ratio_bar.configure(value=(published / decided * 100) if decided else 0)
         self.ratio_text.configure(
             text=(
-                f"Опубликовано {published} · Бан {banned} · "
-                f"из {decided} приложений с финальным статусом"
+                f"На складе с приложением: {published} · Бан в app-upload-consoles: {banned}. "
+                f"Это сравнение двух реестров, не конверсия одной и той же консоли."
                 if decided
-                else "Нет приложений с распознанным финальным статусом."
+                else "Нет публикаций на складе и банов среди отправленных в модерку."
             )
         )
         today = date.today()
-        today_count = sum(record["uploaded_on"] == today for record in self.records)
-        week_count = sum(record["uploaded_on"] >= today - timedelta(days=6) for record in self.records)
-        month_count = sum(record["uploaded_on"] >= today - timedelta(days=29) for record in self.records)
+        today_count = sum(self._period_date(record) == today for record in self.records)
+        week_count = sum(
+            bool(self._period_date(record) and self._period_date(record) >= today - timedelta(days=6))
+            for record in self.records
+        )
+        month_count = sum(
+            bool(self._period_date(record) and self._period_date(record) >= today - timedelta(days=29))
+            for record in self.records
+        )
         moderation_times = [
             (record["moderation_on"] - record["uploaded_on"]).days
             for record in selected
             if isinstance(record.get("moderation_on"), date) and record["moderation_on"] >= record["uploaded_on"]
         ]
         average = f"{sum(moderation_times) / len(moderation_times):.1f} дн." if moderation_times else "нет данных"
-        forecast = round(100 * published / decided) if decided else 0
         self.insight_text.configure(
             text=(
-                f"Сегодня: {today_count} · 7 дней: {week_count} · 30 дней: {month_count}   |   "
-                f"Среднее до модерации: {average}   |   Прогноз: ~{forecast} публикаций на следующие 100 заливов"
+                f"В модерку: сегодня {today_count} · 7 дней {week_count} · 30 дней {month_count}   |   "
+                f"Среднее до модерации: {average}   |   Прогноз публикаций появится, когда CRM свяжет записи двух реестров."
             )
         )
 
         monthly: dict[str, Counter] = defaultdict(Counter)
+        monthly_uploads: Counter = Counter()
         for record in self.records:
-            monthly[_month_key(record["uploaded_on"])][self._classify(record)] += 1
+            monthly_uploads[_month_key(record["uploaded_on"])] += 1
+        for record in self.records:
+            period_date = self._period_date(record)
+            if period_date:
+                monthly[_month_key(period_date)][self._classify(record)] += 1
         for record in self.publications:
-            monthly[_month_key(record["uploaded_on"])]["Опубликовано"] += 1
+            if isinstance(record.get("uploaded_on"), date):
+                monthly[_month_key(record["uploaded_on"])]["Опубликовано"] += 1
         self._replace(
             self.monthly_tree,
             [
                 (
-                    _month_title(key), sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"],
+                    _month_title(key), monthly_uploads[key], sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"],
                     f"{counts['Бан'] / (sum(counts.values()) - counts['Опубликовано']):.0%}" if sum(counts.values()) > counts["Опубликовано"] else "—",
                 )
-                for key, counts in sorted(monthly.items(), reverse=True)
+                for key, counts in sorted({**monthly, **{key: monthly[key] for key in monthly_uploads}}.items(), reverse=True)
             ],
         )
 
         daily: dict[date, Counter] = defaultdict(Counter)
         weekly: dict[date, Counter] = defaultdict(Counter)
+        daily_uploads: Counter = Counter(record["uploaded_on"] for record in selected_uploads)
+        weekly_uploads: Counter = Counter(_week_start(record["uploaded_on"]) for record in selected_uploads)
         for record in selected:
-            value = record["uploaded_on"]
+            value = self._period_date(record)
             outcome = self._classify(record)
-            daily[value][outcome] += 1
-            weekly[_week_start(value)][outcome] += 1
+            if value:
+                daily[value][outcome] += 1
+                weekly[_week_start(value)][outcome] += 1
         for record in selected_publications:
             value = record["uploaded_on"]
+            if not isinstance(value, date):
+                continue
             daily[value]["Опубликовано"] += 1
             weekly[_week_start(value)]["Опубликовано"] += 1
         self._replace(
             self.daily_tree,
-            [(value.strftime("%d.%m.%Y"), sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"]) for value, counts in sorted(daily.items(), reverse=True)],
+            [
+                (value.strftime("%d.%m.%Y"), daily_uploads[value], sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"])
+                for value, counts in sorted({**daily, **{key: daily[key] for key in daily_uploads}}.items(), reverse=True)
+            ],
         )
         self._replace(
             self.weekly_tree,
-            [(value.strftime("%d.%m.%Y"), sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"]) for value, counts in sorted(weekly.items(), reverse=True)],
+            [
+                (value.strftime("%d.%m.%Y"), weekly_uploads[value], sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"])
+                for value, counts in sorted({**weekly, **{key: weekly[key] for key in weekly_uploads}}.items(), reverse=True)
+            ],
         )
         self._replace(
             self.status_tree,
@@ -315,11 +372,12 @@ class UploadStatisticsWindow(tk.Toplevel):
                 for status, count in Counter(str(record.get("status") or "Без статуса") for record in selected).most_common()
             ],
         )
-        funnel_order = ("Залито", "На модерации", "В публикацию", "Опубликовано", "Бан", "Апелляция")
+        funnel_order = ("В модерку", "На модерации", "В публикацию", "Опубликовано", "Бан", "Апелляция")
         funnel_counts = Counter(self._classify(record) for record in selected)
+        funnel_counts["Опубликовано"] = published
         self._replace(
             self.funnel_tree,
-            [(stage, total if stage == "Залито" else funnel_counts[stage], f"{(total if stage == 'Залито' else funnel_counts[stage]) / total:.0%}" if total else "—") for stage in funnel_order],
+            [(stage, total if stage == "В модерку" else funnel_counts[stage], f"{(total if stage == 'В модерку' else funnel_counts[stage]) / total:.0%}" if total else "—") for stage in funnel_order],
         )
         grouped: dict[str, Counter] = defaultdict(Counter)
         for record in selected:
@@ -333,6 +391,35 @@ class UploadStatisticsWindow(tk.Toplevel):
             [
                 (label, sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"], f"{counts['Бан'] / (sum(counts.values()) - counts['Опубликовано']):.0%}" if sum(counts.values()) > counts["Опубликовано"] else "—")
                 for label, counts in sorted(grouped.items(), key=lambda item: (-sum(item[1].values()), item[0]))
+            ],
+        )
+        geo_bans: dict[str, Counter] = defaultdict(Counter)
+        for record in selected_uploads:
+            counts = geo_bans[str(record.get("geo") or "—")]
+            counts["uploads"] += 1
+            if self._classify(record) == "Бан":
+                counts["banned"] += 1
+        for record in selected:
+            geo_bans[str(record.get("geo") or "—")]["moderation"] += 1
+        self._replace(
+            self.geo_bans_tree,
+            [
+                (
+                    geo,
+                    counts["uploads"],
+                    counts["moderation"],
+                    counts["banned"],
+                    f"{counts['banned'] / counts['uploads']:.0%}" if counts["uploads"] else "—",
+                    f"{counts['banned'] / banned:.0%}" if banned else "—",
+                )
+                for geo, counts in sorted(
+                    geo_bans.items(),
+                    key=lambda item: (
+                        -(item[1]["banned"] / item[1]["uploads"]) if item[1]["uploads"] else 0,
+                        -item[1]["banned"],
+                        item[0],
+                    ),
+                )
             ],
         )
         problems = []
