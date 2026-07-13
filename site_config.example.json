@@ -1,0 +1,21 @@
+{
+  "login_url": "https://farm.farmchel.org/admin/login",
+  "consoles_url": "https://farm.farmchel.org/admin/app-upload-consoles",
+  "email": "",
+  "password": "",
+  "blocked_statuses": [
+    "бан",
+    "апел",
+    "повт. апел"
+  ],
+  "octo_command_template": "",
+  "octo_local_api": "http://127.0.0.1:58888/api/profiles/start",
+  "octo_uuid_by_profile": {},
+  "octo_api_token": "",
+  "octo_cloud_api_base": "https://app.octobrowser.net/api/v2/automation",
+  "octo_cloud_api_fallbacks": [
+    "https://app.octobrowser-mirror1.com/api/v2/automation",
+    "https://app.octobrowser-mirror1.net/api/v2/automation",
+    "https://app.octobrowser-mirror1.org/api/v2/automation"
+  ]
+}

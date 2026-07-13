@@ -1,0 +1,8 @@
+{
+  "startedAt": "2026-07-07T12:51:26.362Z",
+  "cdpUrl": "ws://127.0.0.1:58868/devtools/browser/0e9e44a8-3560-4eb0-843a-bd0b7a20b41a",
+  "startUrl": "https://play.google.com/console",
+  "screenshots": true,
+  "screenshotDelayMs": 900,
+  "note": "Do not upload secrets, cookies, passwords, or private account data. Review files before sharing."
+}
