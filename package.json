@@ -1,0 +1,26 @@
+{
+  "name": "gplay-automation-suite",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Google Play console checker and resilient Octo/Playwright automation desktop suite.",
+  "scripts": {
+    "check": "node src/check.mjs",
+    "octo-active": "node src/octo-active.mjs",
+    "octo-start": "node src/octo-start.mjs",
+    "octo-stop": "node src/octo-stop.mjs",
+    "run": "node src/run.mjs",
+    "dry-run": "node src/run.mjs --dry-run=true",
+    "preflight": "node src/run.mjs --preflight-only=true --dry-run=true --config=automation_config.json",
+    "show-env": "node src/show-env.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "syntax": "node --check src/common.mjs && node --check src/actions.mjs && node --check src/sections.mjs && node --check src/run.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "playwright": "^1.61.1"
+  }
+}

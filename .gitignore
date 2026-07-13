@@ -1,0 +1,14 @@
+node_modules/
+.venv/
+.env
+site_config.json
+automation_config.json
+automation_config_*.json
+logs/*
+screenshots/*
+!logs/.gitkeep
+!screenshots/.gitkeep
+__pycache__/
+*.pyc
+.cursor/
+gplay_automation_suite_v0_2/

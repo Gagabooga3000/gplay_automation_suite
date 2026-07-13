@@ -1,0 +1,114 @@
+Ты анализируешь Android-проект приложения в этом чате и сам заполняешь готовый JSON-шаблон для Google Play Automation Suite. Я ничего вручную не заполняю — ты извлекаешь всё из кода, файлов и структуры проекта.
+
+## Что сделать
+
+1. Изучи весь проект приложения (папку, которую я прикрепил).
+2. Сам найди и извлеки всю информацию для шаблона.
+3. Сгенерируй ОДИН валидный JSON automation_config — его я загружу в программу через «Загрузить шаблон».
+
+## Где искать данные (обязательно пройдись по проекту)
+
+| Поле | Где искать |
+|------|------------|
+| appName | strings.xml (app_name), AndroidManifest label, README |
+| packageName | build.gradle applicationId, AndroidManifest |
+| shortDescription, fullDescription | README, strings.xml, комментарии, экраны — если нет, напиши сам по функционалу приложения |
+| category | по назначению приложения (Tools, Productivity, Education, Lifestyle, Entertainment, Books & Reference, Health & Fitness, Finance и т.д.) |
+| contactEmail, website | README, About-экран, strings, gradle, privacy policy |
+| privacyPolicyUrl | README, ссылки в коде, типичный путь на сайте разработчика; если нет — сгенерируй логичный URL по домену/пакету и пометь в чеклисте |
+| hasAds / usesAdvertisingId | AdMob, Google Ads, mediation SDK в build.gradle, AndroidManifest meta-data |
+| requiresLogin | экраны Login/Auth, Firebase Auth, API с токенами |
+| loginInstructions | если есть логин — напиши пошаговую инструкцию для ревьюера Google |
+| collectsData | permissions (INTERNET, LOCATION, CAMERA, READ_CONTACTS…), Firebase Analytics, Crashlytics, account creation, forms |
+| financial / health / government | по функционалу и зависимостям |
+| appealsToChildren, ageGroups | детский UI, COPPA, Family policy в коде/README |
+| versionName, releaseNotes | build.gradle versionName, CHANGELOG, README |
+| iconPath | store_assets/, play_store/, res/mipmap-*, drawable с icon в названии |
+| featureGraphicPath | store_assets/banner*, feature_graphic*, 1024x500 |
+| screenshots | store_assets/screenshot*, play_store/screenshots*, любые PNG/JPG 9:16 в папках ассетов |
+| aabPath | release/*.aab, app/build/outputs/bundle/release/*.aab |
+| developerId, appId | только если есть в проекте или в URL Play Console; иначе "" |
+
+Пути к файлам — абсолютные Windows (E:/... или C:/...). Если файл найден относительно корня проекта — собери полный путь от корня проекта.
+
+## Правила заполнения
+
+1. Строго следуй SCHEMA ниже — те же ключи и вложенность.
+2. Всегда: "dryRun": true, "submitForReview": false, "release.submit": false, "release.saveRelease": false.
+3. "releaseUpload": true только если нашёл реальный .aab файл на диске.
+4. Нет сбора данных → "dataSafety": { "skip": true }.
+5. Есть сбор/передача данных → "dataSafety": { "skip": false, "collectsOrSharesData": true, "answers": {} } — answers не выдумывай.
+6. Нет рекламы → containsAds: false, usesAdvertisingId: false.
+7. storeListing: appName ≤ 30, shortDescription ≤ 80, fullDescription ≤ 4000 — fullDescription пиши продающий текст с буллетами по реальным фичам приложения.
+8. screenshots и phoneScreenshots — одинаковые массивы найденных скриншотов (минимум 3, если есть).
+9. sections: включи все стандартные разделы (true), кроме releaseUpload (false если нет aab) и submitForReview (всегда false).
+10. contentRating: category "All Other App Types", allAnswersNo: true, email = contactEmail.
+11. targetAudience: по умолчанию ["18 and over"], appealsToChildren: false — меняй только если приложение явно детское.
+
+## SCHEMA (выходной формат)
+
+{
+  "dryRun": true,
+  "developerId": "",
+  "appId": "",
+  "screenshots": true,
+  "actionScreenshots": false,
+  "stopOnError": true,
+  "sectionRetries": 2,
+  "sectionRetryDelayMs": 1200,
+  "confirmBeforeLegalSubmit": true,
+  "sections": {
+    "privacyPolicy": true,
+    "appAccess": true,
+    "ads": true,
+    "contentRating": true,
+    "targetAudience": true,
+    "dataSafety": true,
+    "governmentApps": true,
+    "financialFeatures": true,
+    "advertisingId": true,
+    "health": true,
+    "storeSettings": true,
+    "storeListing": true,
+    "releaseUpload": false,
+    "submitForReview": false
+  },
+  "privacyPolicy": { "url": "" },
+  "appAccess": { "requiresLogin": false, "username": "", "password": "", "instructions": "" },
+  "ads": { "containsAds": false },
+  "contentRating": { "email": "", "category": "All Other App Types", "allAnswersNo": true, "answers": {} },
+  "targetAudience": { "ageGroups": ["18 and over"], "appealsToChildren": false, "restrictMinors": false },
+  "governmentApps": { "isGovernmentApp": false },
+  "financialFeatures": { "hasFinancialFeatures": false, "selectedFeatures": [] },
+  "health": { "hasHealthFeatures": false, "selectedFeatures": [] },
+  "dataSafety": { "skip": true },
+  "advertisingId": { "usesAdvertisingId": false },
+  "storeSettings": { "category": "Tools", "contactEmail": "", "website": "", "phone": "" },
+  "storeListing": {
+    "appName": "",
+    "shortDescription": "",
+    "fullDescription": "",
+    "iconPath": "",
+    "featureGraphicPath": "",
+    "screenshots": [],
+    "phoneScreenshots": [],
+    "sevenInchScreenshots": [],
+    "tenInchScreenshots": []
+  },
+  "release": {
+    "track": "internal-testing",
+    "aabPath": "",
+    "releaseName": "",
+    "releaseNotes": "",
+    "submit": false,
+    "saveRelease": false
+  }
+}
+
+## Формат ответа
+
+1. Сначала JSON в одном блоке кода — готовый файл для сохранения.
+2. Потом короткий чеклист: что нашёл в проекте, что угадал, что проверить (developerId, appId, privacy URL, пути к файлам).
+3. Не проси меня заполнять поля — если данных нет в проекте, сделай лучшее предположение и напиши об этом в чеклисте.
+
+Начинай анализ проекта приложения сейчас.

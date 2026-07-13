@@ -1,0 +1,186 @@
+Ты работаешь как агент в Cursor. Твоя задача — проанализировать Android-проект приложения, собрать JSON-шаблон для Google Play Automation Suite и **сохранить его на диск** в отдельную папку для автозалития.
+
+Я ничего вручную не заполняю. Ты сам извлекаешь данные из кода, создаёшь файлы и кладёшь их в нужную папку.
+
+---
+
+## Контекст
+
+- Программа: **Google Play Automation Suite** (папка `gplay_automation_suite-main`).
+- Шаблоны автозалития хранятся в: `templates/<packageName>/`
+- Основной файл шаблона: `templates/<packageName>/automation_config.json`
+- В GUI программы шаблон загружается кнопкой **«Загрузить шаблон»** (открывается папка `templates/`).
+
+Если Android-проект и suite лежат в разных местах — используй абсолютные пути Windows (`C:/...` или `E:/...`).
+
+---
+
+## Что сделать (пошагово)
+
+1. **Изучи весь Android-проект**, который я прикрепил (@папка или @файлы).
+2. **Извлеки все данные** для шаблона (см. таблицу ниже).
+3. **Определи `packageName`** из `applicationId` / `AndroidManifest` — это имя подпапки в `templates/`.
+4. **Создай папку** (если её нет):
+   ```
+   gplay_automation_suite-main/templates/<packageName>/
+   ```
+5. **Запиши файл**:
+   ```
+   gplay_automation_suite-main/templates/<packageName>/automation_config.json
+   ```
+   — валидный JSON, UTF-8, `indent=2`, без комментариев.
+6. **Запиши чеклист** рядом:
+   ```
+   gplay_automation_suite-main/templates/<packageName>/CHECKLIST.md
+   ```
+   — что нашёл в проекте, что угадал, что проверить перед реальным запуском.
+7. В ответе в чате кратко напиши: путь к шаблону, packageName, developerId/appId (если есть), и 3–5 пунктов «проверить вручную».
+
+**Не проси меня заполнять поля.** Если данных нет — сделай лучшее предумозрение и пометь в CHECKLIST.md.
+
+---
+
+## Где искать данные
+
+| Поле | Где искать |
+|------|------------|
+| appName | `strings.xml` (`app_name`), label в AndroidManifest, README |
+| packageName | `build.gradle` / `build.gradle.kts` → `applicationId`, AndroidManifest |
+| shortDescription, fullDescription | README, strings, UI-тексты; если нет — напиши по функционалу |
+| category | по назначению (Tools, Productivity, Education, Lifestyle, Entertainment, Books & Reference, Health & Fitness, Finance…) |
+| contactEmail, website | README, About, strings, privacy policy, gradle |
+| privacyPolicyUrl | README, ссылки в коде; если нет — логичный URL по домену/пакету |
+| hasAds / usesAdvertisingId | AdMob, mediation SDK в gradle и manifest |
+| requiresLogin | Login/Auth экраны, Firebase Auth, API с токенами |
+| loginInstructions | пошаговая инструкция для ревьюера Google, если есть логин |
+| collectsData | permissions, Analytics, Crashlytics, формы, аккаунты |
+| financial / health / government | по функционалу и зависимостям |
+| appealsToChildren, ageGroups | детский UI, COPPA, Family policy |
+| versionName, releaseNotes | build.gradle `versionName`, CHANGELOG, README |
+| iconPath | `store_assets/`, `play_store/`, `res/mipmap-*`, drawable с icon |
+| featureGraphicPath | `store_assets/banner*`, `feature_graphic*`, 1024×500 |
+| screenshots | `store_assets/screenshot*`, `play_store/screenshots*`, PNG/JPG 9:16 |
+| aabPath | `release/*.aab`, `app/build/outputs/bundle/release/*.aab` |
+| developerId, appId | только если есть в проекте или URL Play Console; иначе `""` |
+
+**Пути к файлам** — абсолютные Windows. Если файл найден относительно корня Android-проекта — собери полный путь.
+
+---
+
+## Правила заполнения JSON
+
+1. Строго следуй SCHEMA ниже — те же ключи и вложенность.
+2. Всегда безопасный режим:
+   - `"dryRun": true`
+   - `"submitForReview": false` (в `sections`)
+   - `"release.submit": false`
+   - `"release.saveRelease": false`
+3. `"sections.releaseUpload": true` **только** если на диске найден реальный `.aab`.
+4. Нет сбора данных → `"dataSafety": { "skip": true }`.
+5. Есть сбор/передача → `"dataSafety": { "skip": false, "collectsOrSharesData": true }` — `answers` не выдумывай.
+6. Нет рекламы → `containsAds: false`, `usesAdvertisingId: false`.
+7. `storeListing`: appName ≤ 30, shortDescription ≤ 80, fullDescription ≤ 4000 — fullDescription продающий, с буллетами по реальным фичам.
+8. `screenshots` и `phoneScreenshots` — одинаковые массивы (минимум 3, если файлы есть).
+9. `sections`: все стандартные разделы `true`, кроме `releaseUpload` (false без aab) и `submitForReview` (всегда false).
+10. `contentRating`: category `"All Other App Types"`, `allAnswersNo: true`, email = contactEmail.
+11. `targetAudience`: по умолчанию `["18 and over"]`, `appealsToChildren: false` — меняй только для явно детских приложений.
+12. Не включай `uuid`, `profile`, пароли CRM — их пользователь задаёт в GUI перед запуском.
+
+---
+
+## SCHEMA (automation_config.json)
+
+```json
+{
+  "dryRun": true,
+  "developerId": "",
+  "appId": "",
+  "screenshots": true,
+  "actionScreenshots": false,
+  "stopOnError": true,
+  "sectionRetries": 2,
+  "sectionRetryDelayMs": 1200,
+  "confirmBeforeLegalSubmit": true,
+  "sections": {
+    "privacyPolicy": true,
+    "appAccess": true,
+    "ads": true,
+    "contentRating": true,
+    "targetAudience": true,
+    "dataSafety": true,
+    "governmentApps": true,
+    "financialFeatures": true,
+    "advertisingId": true,
+    "health": true,
+    "storeSettings": true,
+    "storeListing": true,
+    "releaseUpload": false,
+    "submitForReview": false
+  },
+  "privacyPolicy": { "url": "" },
+  "appAccess": { "requiresLogin": false, "username": "", "password": "", "instructions": "" },
+  "ads": { "containsAds": false },
+  "contentRating": { "email": "", "category": "All Other App Types", "allAnswersNo": true, "answers": {} },
+  "targetAudience": { "ageGroups": ["18 and over"], "appealsToChildren": false, "restrictMinors": false },
+  "governmentApps": { "isGovernmentApp": false },
+  "financialFeatures": { "hasFinancialFeatures": false, "selectedFeatures": [] },
+  "health": { "hasHealthFeatures": false, "selectedFeatures": [] },
+  "dataSafety": { "skip": true },
+  "advertisingId": { "usesAdvertisingId": false },
+  "storeSettings": { "category": "Tools", "contactEmail": "", "website": "", "phone": "" },
+  "storeListing": {
+    "appName": "",
+    "shortDescription": "",
+    "fullDescription": "",
+    "iconPath": "",
+    "featureGraphicPath": "",
+    "screenshots": [],
+    "phoneScreenshots": [],
+    "sevenInchScreenshots": [],
+    "tenInchScreenshots": []
+  },
+  "release": {
+    "track": "internal-testing",
+    "aabPath": "",
+    "releaseName": "",
+    "releaseNotes": "",
+    "submit": false,
+    "saveRelease": false
+  }
+}
+```
+
+---
+
+## Формат CHECKLIST.md
+
+```markdown
+# <appName> (<packageName>)
+
+## Найдено в проекте
+- ...
+
+## Угадано / сгенерировано
+- ...
+
+## Проверить перед запуском
+- [ ] developerId и appId (вставить URL из Play Console → «Извлечь ID»)
+- [ ] Пути к icon, feature graphic, screenshots, aab существуют на диске
+- [ ] privacyPolicyUrl открывается в браузере
+- [ ] Первый запуск только с Dry-run
+- [ ] Octo-профиль авторизован в нужной консоли
+```
+
+---
+
+## Как пользователь будет применять шаблон
+
+1. Запустить `run.bat` → открыть **Автоматизация**.
+2. Вставить URL Play Console → **Извлечь ID** (если developerId/appId пустые в шаблоне).
+3. **Загрузить шаблон** → выбрать `templates/<packageName>/automation_config.json`.
+4. Проверить пути к файлам и разделы.
+5. Запуск с **Dry-run** → проверить `logs/` → при необходимости отключить Dry-run.
+
+---
+
+Начинай: проанализируй прикреплённый Android-проект, создай папку в `templates/` и сохрани файлы на диск.
