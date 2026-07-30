@@ -11,13 +11,13 @@ import {
 import {
   activeDialog,
   activeMegaOverlay,
-  activeSidePanel,
   answerVisibleRadioGroups,
   clickButton,
   clickEditInSection,
   completeFormWizard,
   findButton,
   closeDialog,
+  ensureMegaOverlayClosed,
   fillInput,
   saveChanges,
   scopedContext,
@@ -67,9 +67,40 @@ async function readTargetAudiencePrerequisites(page) {
 }
 
 async function isContentRatingQuestionnaireReady(page) {
+  // URL is the authoritative signal — overview chrome can contain unrelated email fields.
   if (/content-rating-iarc-questionnaire/i.test(page.url())) return true;
-  const email = page.locator('input[type="email"], [role="group"][aria-label*="Email" i] input').first();
+  if (/content-rating-overview/i.test(page.url())) return false;
+  const email = page.locator(
+    'input[type="email"], [role="group"][aria-label*="Email" i] input, input[aria-label*="Email" i], input[placeholder*="Email" i]',
+  ).first();
   return await email.isVisible().catch(() => false);
+}
+
+async function isContentRatingOverviewCompleted(page) {
+  const url = page.url();
+  if (/applied=true/i.test(url)) return true;
+  const body = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '');
+  return /IARC status[\s\S]{0,120}Completed/i.test(body)
+    || /Your current ratings[\s\S]{0,200}Completed/i.test(body)
+    || /Ratings applied/i.test(body)
+    || (/Current rating/i.test(body) && /Edit questionnaire|Start questionnaire/i.test(body) && /PEGI|ESRB|IARC|Completed/i.test(body));
+}
+
+async function verifyContentRatingCompleted(page, ctx) {
+  await openSection(
+    page,
+    ctx.config,
+    'app-content/content-rating-overview?source=dashboard',
+    'content_rating_verification',
+    ctx,
+  );
+  if (!(await isContentRatingOverviewCompleted(page))) {
+    throw makeError(
+      'Content Rating questionnaire was saved but Play Console still reports it as incomplete',
+      'CONTENT_RATING_NOT_COMPLETED',
+    );
+  }
+  ctx.logger.ok('Content Rating completion verified on overview', { section: 'content_rating' });
 }
 
 async function ensureContentRatingQuestionnaire(page, ctx, action) {
@@ -80,9 +111,19 @@ async function ensureContentRatingQuestionnaire(page, ctx, action) {
 
   const resumed = await clickButton(
     page,
-    ['Edit questionnaire', 'Continue questionnaire', 'Resume questionnaire', 'Edit'],
+    [
+      'Edit questionnaire',
+      'Continue questionnaire',
+      'Resume questionnaire',
+      'Start questionnaire',
+      'Take questionnaire',
+      'Apply for a rating',
+      'Apply rating',
+      'Edit',
+      /^Start$/i,
+    ],
     action,
-    { optional: true, exact: true, timeout: 2_500 },
+    { optional: true, exact: false, timeout: 3_500 },
   );
   if (resumed.clicked) {
     await waitForUi(page);
@@ -92,9 +133,9 @@ async function ensureContentRatingQuestionnaire(page, ctx, action) {
   if (!ctx.config.dryRun) {
     const started = await clickButton(
       page,
-      [/^Start questionnaire$/i, /^Take questionnaire$/i],
+      [/^Start questionnaire$/i, /^Take questionnaire$/i, /^Apply for a rating$/i, /^Start$/i],
       action,
-      { optional: true, exact: true, timeout: 1_500 },
+      { optional: true, exact: false, timeout: 2_500 },
     );
     if (started.clicked) {
       await waitForUi(page);
@@ -241,16 +282,40 @@ export async function contentRating(page, ctx) {
   const action = scopedContext(ctx, section);
   const rating = ctx.config.contentRating;
   await openSection(page, ctx.config, 'app-content/content-rating-overview?source=dashboard', section, ctx);
+  if (await isContentRatingOverviewCompleted(page)) {
+    ctx.logger.info('Content Rating is already completed; no new questionnaire is needed', { section });
+    await finishSection(page, ctx.config, section, ctx);
+    return;
+  }
   await ensureContentRatingQuestionnaire(page, ctx, action);
+  if (!/content-rating-iarc-questionnaire/i.test(page.url()) && !(await isContentRatingQuestionnaireReady(page))) {
+    throw makeError(
+      'Content Rating questionnaire is not open. Open the IARC questionnaire before filling email.',
+      'CONTENT_RATING_QUESTIONNAIRE_NOT_OPEN',
+      { section },
+    );
+  }
 
   let changed = false;
   const email = rating.email || ctx.config.storeSettings.contactEmail;
-  const emailResult = await fillInput(page, ['Email address', 'Email'], email, action, opts(ctx, {
+  const emailResult = await fillInput(page, [
+    'Email address',
+    'Email',
+    'Email Address',
+    'Электронная почта',
+    'Адрес электронной почты',
+  ], email, action, opts(ctx, {
     optional: ctx.config.dryRun,
+    timeout: 8_000,
     selectors: [
       'input[type="email"]',
+      'input[autocomplete="email"]',
       '[role="group"][aria-label*="Email" i] input',
+      'input[aria-label*="Email" i]',
+      'input[placeholder*="Email" i]',
       'console-form-row input[type="email"]',
+      'material-input input[type="email"]',
+      'material-input input[type="text"]',
     ],
   }));
   if (!ctx.config.dryRun && !emailResult.found) {
@@ -291,7 +356,10 @@ export async function contentRating(page, ctx) {
   }
 
   const wizard = await completeFormWizard(page, action, {
-    maxSteps: 20,
+    maxSteps: 25,
+    waitForEnabled: 5_000,
+    saveNames: ['Submit', 'Calculate', 'Save', 'Save as draft', 'Save draft'],
+    blockSaveWhileNext: true,
     onStep: async () => answerContentRatingTabs(page, rating, action, ctx),
   });
   changed = addChanged(changed, wizard);
@@ -299,14 +367,43 @@ export async function contentRating(page, ctx) {
   if (wizard.groups === 0) {
     throw makeError('Content Rating questions were not found', 'CONTENT_RATING_QUESTIONS_NOT_FOUND');
   }
-  if (!wizard.saved) {
+
+  // Official flow ends on Summary → Submit. Keep advancing if a draft Save left Next enabled.
+  for (let advance = 0; advance < 12; advance += 1) {
+    const next = await findButton(page, ['Next'], { exact: true, timeout: 800 });
+    if (next && await next.isEnabled().catch(() => false) && (await next.getAttribute('aria-disabled').catch(() => null)) !== 'true') {
+      await answerContentRatingTabs(page, rating, action, ctx);
+      ctx.logger.info('Content Rating still has Next; continuing questionnaire', { section, advance });
+      await clickButton(page, ['Next'], action, { exact: true, afterClick: 'quick', waitTimeout: 3_000 });
+      changed = true;
+      continue;
+    }
+    break;
+  }
+
+  const submit = await findButton(page, ['Submit'], { exact: true, timeout: 2_000 });
+  if (submit && (await submit.isEnabled().catch(() => false)) && (await submit.getAttribute('aria-disabled').catch(() => null)) !== 'true') {
+    await clickButton(page, ['Submit'], action, { exact: true, afterClick: 'navigation', waitTimeout: 12_000 });
+    changed = true;
+  } else if (!wizard.saved && !wizard.alreadySaved) {
     await saveChanges(page, true, action, {
-      names: ['Save', 'Save as draft', 'Submit'],
+      names: ['Submit', 'Save', 'Save as draft', 'Save draft'],
       forceSave: true,
       footer: true,
       dryRun: false,
     });
   }
+
+  const leftoverNext = await findButton(page, ['Next'], { exact: true, timeout: 500 });
+  if (leftoverNext && (await leftoverNext.isEnabled().catch(() => false))
+    && (await leftoverNext.getAttribute('aria-disabled').catch(() => null)) !== 'true') {
+    throw makeError(
+      'Content Rating questionnaire was not finished; Next is still available after Save/Submit',
+      'CONTENT_RATING_INCOMPLETE',
+    );
+  }
+
+  await verifyContentRatingCompleted(page, ctx);
   await finishSection(page, ctx.config, section, ctx);
 }
 
@@ -370,25 +467,34 @@ export async function targetAudience(page, ctx) {
     },
   });
   changed = addChanged(changed, wizard);
-  if (!wizard.saved) {
+  if (!wizard.saved && !wizard.alreadySaved) {
     await saveChanges(page, changed, action, { forceSave: true, footer: true, dryRun: false });
   }
   await finishSection(page, ctx.config, section, ctx);
 }
 
 async function skipDataSafetyCarousel(page, ctx, action) {
-  const carousel = page.locator('console-carousel');
+  const carousel = page.locator('console-carousel, onboarding-carousel, [debug-id*="carousel" i]');
   if (!(await carousel.first().isVisible().catch(() => false))) return;
 
   ctx.logger.info('Advance Data Safety intro carousel', { section: action.section });
-  for (let slide = 0; slide < 5; slide += 1) {
-    const buttons = carousel.locator('button:visible');
-    const count = await buttons.count().catch(() => 0);
-    if (!count) break;
-    const forward = buttons.nth(Math.max(0, count - 1));
-    await forward.click({ timeout: 2_000 }).catch(() => {});
-    await waitForUi(page, { mode: 'quick', timeout: 2_000, settle: 40 });
+  for (let slide = 0; slide < 6; slide += 1) {
     if (!(await carousel.first().isVisible().catch(() => false))) break;
+    const dismissed = await clickButton(page, ['Get started', 'Start', 'Next', 'Close', 'Done'], action, {
+      optional: true,
+      exact: false,
+      afterClick: 'quick',
+      waitTimeout: 1_200,
+      timeout: 800,
+      scope: carousel.first(),
+    });
+    if (!dismissed.clicked) {
+      const buttons = carousel.locator('button:visible');
+      const count = await buttons.count().catch(() => 0);
+      if (!count) break;
+      await buttons.nth(Math.max(0, count - 1)).click({ timeout: 1_500 }).catch(() => {});
+    }
+    await waitForUi(page, { mode: 'quick', timeout: 1_000, settle: 30 });
   }
 }
 
@@ -424,23 +530,30 @@ export async function dataSafety(page, ctx) {
 
   await skipDataSafetyCarousel(page, ctx, action);
 
+  // Bootstrap the collection gate. Play Console often uses unique radio name suffixes
+  // (...--0 / --2); answerVisibleRadioGroups also handles that, but an explicit No helps
+  // unlock Next when only two answers are visible.
+  await selectRadio(
+    page,
+    [
+      /does not collect or share/i,
+      /^No$/,
+    ],
+    action,
+    { exact: false, optional: true, timeout: 2_500 },
+  );
+
   const wizard = await completeFormWizard(page, action, {
     saveNames: ['Save', 'Save draft', 'Save as draft'],
     maxSteps: 20,
-    onStep: async () => {
-      let selected = await selectRadio(page, ['No'], action, { exact: true, optional: true });
-      if (!selected.found) {
-        selected = await selectRadio(
-          page,
-          [/does not collect/i, /does not share/i, /no, my app/i],
-          action,
-          { exact: false, optional: true },
-        );
-      }
-      return { changed: selected.changed, groups: selected.found ? 1 : 0 };
-    },
+    onStep: async () => answerVisibleRadioGroups(
+      page,
+      { allAnswersNo: true, answers: ctx.config.dataSafety.answers || {} },
+      action,
+      { dryRun: false },
+    ),
   });
-  if (!wizard.saved) {
+  if (!wizard.saved && !wizard.alreadySaved) {
     await saveChanges(page, wizard.changed, action, {
       names: ['Save', 'Save draft', 'Save as draft'],
       forceSave: true,
@@ -485,7 +598,7 @@ export async function financialFeatures(page, ctx) {
       onStep: async () => ({ changed: false, groups: 0 }),
     });
     changed = addChanged(changed, wizard);
-    if (!wizard.saved) {
+    if (!wizard.saved && !wizard.alreadySaved) {
       await saveChanges(page, changed, action, { forceSave: true, footer: true, dryRun: false });
     }
   }
@@ -541,7 +654,7 @@ export async function health(page, ctx) {
       onStep: async () => ({ changed: false, groups: 0 }),
     });
     changed = addChanged(changed, wizard);
-    if (!wizard.saved) {
+    if (!wizard.saved && !wizard.alreadySaved) {
       await saveChanges(page, changed, action, { forceSave: true, footer: true, dryRun: false });
     }
   }
@@ -564,12 +677,13 @@ export async function storeSettings(page, ctx) {
 
   await clickEditInSection(page, 'App category', action, opts(ctx));
   if (ctx.config.dryRun) {
+    await ensureMegaOverlayClosed(page, 'App category', action, { timeout: 2_000 });
     await clickEditInSection(page, 'Store listing contact details', action, opts(ctx));
     await finishSection(page, ctx.config, section, ctx);
     return;
   }
 
-  let panel = await activeMegaOverlay(page, 'App category', 8_000);
+  let panel = await activeMegaOverlay(page, 'App category', 5_000);
   if (!panel) throw makeError('App category edit panel did not open', 'DIALOG_NOT_OPENED', { section });
   let changed = false;
   const appType = applicationType(settings.category);
@@ -601,14 +715,22 @@ export async function storeSettings(page, ctx) {
       ],
     },
   ));
-  await saveChanges(page, changed, action, { scope: panel, closeIfUnchanged: true, waitForDialogClose: true });
-  await closeDialog(page, action);
-  await waitForUi(page, { timeout: 3_000, settle: 250 });
+  // Mega-overlay Save often leaves the panel open with Save disabled. Close explicitly
+  // instead of waiting 12s+ on dialog-hide detection (the modal-in-modal hang).
+  await saveChanges(page, changed, action, {
+    scope: panel,
+    closeIfUnchanged: true,
+    waitForDialogClose: true,
+    overlayTitle: 'App category',
+    afterClick: 'quick',
+    dialogCloseTimeout: 4_000,
+    throwIfOverlayOpen: true,
+  });
+  await ensureMegaOverlayClosed(page, 'App category', action, { timeout: 2_000, throwIfOpen: true });
+  await waitForUi(page, { mode: 'quick', timeout: 800, settle: 40 });
 
-  await clickEditInSection(page, 'Store listing contact details', action);
-  panel = await activeMegaOverlay(page, 'Store listing contact details', 8_000)
-    || await activeSidePanel(page, 2_000)
-    || await activeDialog(page, 2_000);
+  await clickEditInSection(page, 'Store listing contact details', action, { afterClick: 'quick' });
+  panel = await activeMegaOverlay(page, 'Store listing contact details', 5_000);
   if (!panel) throw makeError('Store listing contact edit panel did not open', 'DIALOG_NOT_OPENED', { section });
   changed = false;
   changed = addChanged(changed, await fillInput(page, ['Email address', 'Email'], settings.contactEmail, action, {
@@ -621,8 +743,16 @@ export async function storeSettings(page, ctx) {
   }));
   if (settings.website) changed = addChanged(changed, await fillInput(page, ['Website'], settings.website, action, { scope: panel, optional: true }));
   if (settings.phone) changed = addChanged(changed, await fillInput(page, ['Phone number', 'Phone'], settings.phone, action, { scope: panel, optional: true }));
-  await saveChanges(page, changed, action, { scope: panel, closeIfUnchanged: true, waitForDialogClose: true });
-  await closeDialog(page, action);
+  await saveChanges(page, changed, action, {
+    scope: panel,
+    closeIfUnchanged: true,
+    waitForDialogClose: true,
+    overlayTitle: 'Store listing contact details',
+    afterClick: 'quick',
+    dialogCloseTimeout: 4_000,
+    throwIfOverlayOpen: true,
+  });
+  await ensureMegaOverlayClosed(page, 'Store listing contact details', action, { timeout: 2_000 });
   await finishSection(page, ctx.config, section, ctx);
 }
 

@@ -96,6 +96,7 @@ async function main() {
   const artifacts = createRunArtifacts(runDir);
   const ctx = { config, logger, artifacts, runDir, confirmSubmit };
   let page;
+  let browser;
 
   logger.info('Starting Google Play Automation Suite', {
     configPath: config.__configPath,
@@ -110,7 +111,8 @@ async function main() {
     for (const warning of validation.warnings) logger.warn(warning);
 
     const cdpUrl = await discoverCdpUrl(config, logger);
-    const connected = await connectToBrowser(cdpUrl);
+    const connected = await connectToBrowser(cdpUrl, config);
+    browser = connected.browser;
     page = connected.page;
     await artifacts.screenshot(page, 'start', config.screenshots, false);
     await browserPreflight(page, config, logger, artifacts);
@@ -147,7 +149,17 @@ async function main() {
     }
     logger.finish('failed', { code: error?.code, error: error?.message, runDir });
     process.exitCode = 1;
+  } finally {
+    // Disconnect CDP only. NEVER browser.close() — иначе Dolphin/Octo профиль закроется.
+    try {
+      if (browser) browser.disconnect();
+    } catch {
+      // ignore
+    }
   }
 }
 
 await main();
+// Exit after disconnect so the desktop UI never waits forever.
+// External Dolphin/Octo profile stays open.
+process.exit(process.exitCode || 0);

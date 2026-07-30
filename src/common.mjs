@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { chromium } from 'playwright';
 
@@ -73,6 +74,7 @@ export function normalizeConfig(input, configPath = 'automation_config.json') {
   config.developerId = String(config.developerId || '').trim();
   config.appId = String(config.appId || '').trim();
   config.dryRun = config.dryRun !== false;
+  config.authWaitMs = numberValue(config.authWaitMs, 180_000, 30_000, 900_000);
   config.screenshots = config.screenshots !== false;
   config.actionScreenshots = config.actionScreenshots === true;
   config.stopOnError = config.stopOnError !== false;
@@ -182,6 +184,10 @@ export function normalizeConfig(input, configPath = 'automation_config.json') {
     config.storeListing.screenshots = discovered;
   }
   config.release.aabPath = resolveFile(config.release.aabPath);
+  config.uuid = String(config.uuid || config.profileId || '').trim();
+  config.profile = String(config.profile || '').trim();
+  // Lock provider for this job so leftover .env cannot change Octo↔Dolphin mid-run.
+  config.browserProvider = browserProvider(config);
   config.__configPath = path.resolve(configPath);
   return config;
 }
@@ -239,9 +245,21 @@ export function validateConfig(config, options = {}) {
   }
   if (config.sections.storeListing) {
     const listing = config.storeListing;
-    required(errors, listing.appName.length > 0 && listing.appName.length <= 30, 'App name must contain 1–30 characters');
-    required(errors, listing.shortDescription.length > 0 && listing.shortDescription.length <= 80, 'Short description must contain 1–80 characters');
-    required(errors, listing.fullDescription.length > 0 && listing.fullDescription.length <= 4_000, 'Full description must contain 1–4000 characters');
+    required(
+      errors,
+      listing.appName.length > 0 && listing.appName.length <= 30,
+      `App name must contain 1–30 characters (got ${listing.appName.length})`,
+    );
+    required(
+      errors,
+      listing.shortDescription.length > 0 && listing.shortDescription.length <= 80,
+      `Short description must contain 1–80 characters (got ${listing.shortDescription.length})`,
+    );
+    required(
+      errors,
+      listing.fullDescription.length > 0 && listing.fullDescription.length <= 4_000,
+      `Full description must contain 1–4000 characters (got ${listing.fullDescription.length})`,
+    );
     validateFiles(errors, 'App icon', [listing.iconPath]);
     validateFiles(errors, 'Feature graphic', [listing.featureGraphicPath]);
     validateFiles(errors, 'Phone screenshot', listing.phoneScreenshots);
@@ -329,30 +347,191 @@ export function appBase(config) {
   return `https://play.google.com/console/u/0/developers/${config.developerId}/app/${config.appId}`;
 }
 
-export async function discoverCdpUrl(config, logger) {
-  const envEndpoint = String(process.env.OCTO_CDP_URL || '').trim();
-  const localApi = String(process.env.OCTO_LOCAL_API || 'http://127.0.0.1:58888').replace(/\/+$/, '');
-  const wantedUuid = String(process.env.OCTO_PROFILE_UUID || config.uuid || '').replaceAll('-', '').toLowerCase();
-  try {
-    const response = await fetch(`${localApi}/api/profiles/active`, { signal: AbortSignal.timeout(8_000) });
-    if (!response.ok) return '';
-    const payload = await response.json();
-    const profiles = Array.isArray(payload) ? payload : payload?.data || [];
-    const profile = profiles.find(item => !wantedUuid || String(item.uuid || '').replaceAll('-', '').toLowerCase() === wantedUuid) || profiles[0];
-    if (!profile) return envEndpoint;
-    const endpoint = profile.ws_endpoint || profile.wsEndpoint || (profile.debug_port ? `http://127.0.0.1:${profile.debug_port}` : '');
-    if (endpoint) logger.info('Discovered CDP endpoint from Octo Local API', { uuid: profile.uuid, endpoint });
-    return endpoint || envEndpoint;
-  } catch (error) {
-    logger.warn('Could not discover active Octo profile', { error: error?.message });
-    return envEndpoint;
-  }
+export function browserProvider(config = {}) {
+  // Priority: explicit job fields → profile-id shape → env fallback.
+  // Never let a stale .env provider override an explicit Octo/Dolphin job.
+  const fromConfig = String(
+    config.browserProvider
+    || config.browser_type
+    || config.browser
+    || '',
+  ).trim().toLowerCase();
+  if (fromConfig.includes('dolphin') || fromConfig === 'anty' || fromConfig === 'dolf') return 'dolphin';
+  if (fromConfig.includes('octo')) return 'octo';
+
+  const profileId = String(config.uuid || config.profileId || '').replaceAll('-', '').trim();
+  if (/^\d{3,}$/.test(profileId)) return 'dolphin';
+  if (/^[0-9a-f]{32}$/i.test(profileId)) return 'octo';
+
+  const profileName = String(config.profile || '').trim().toUpperCase();
+  if (profileName.startsWith('DOLF')) return 'dolphin';
+
+  const fromEnv = String(process.env.BROWSER_PROVIDER || '').trim().toLowerCase();
+  if (fromEnv.includes('dolphin') || fromEnv === 'anty' || fromEnv === 'dolf') return 'dolphin';
+  return 'octo';
 }
 
-export async function connectToBrowser(cdpUrl) {
+/** Probe CDP without AbortSignal.timeout (Windows-safe). */
+export function cdpEndpointAlive(endpoint, timeoutMs = 2500) {
+  const value = String(endpoint || '').trim();
+  if (!value) return Promise.resolve(false);
+
+  let httpUrl = value;
+  if (value.startsWith('ws://') || value.startsWith('wss://')) {
+    httpUrl = value
+      .replace(/^ws:/i, 'http:')
+      .replace(/^wss:/i, 'https:')
+      .replace(/\/devtools\/browser\/.*$/i, '/json/version');
+  } else {
+    httpUrl = `${value.replace(/\/+$/, '')}/json/version`;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(httpUrl);
+  } catch {
+    return Promise.resolve(false);
+  }
+
+  return new Promise(resolve => {
+    const req = http.get(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search || ''}`,
+        timeout: timeoutMs,
+      },
+      res => {
+        res.resume();
+        resolve(res.statusCode >= 200 && res.statusCode < 500);
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on('error', () => resolve(false));
+  });
+}
+
+function octoEnvEndpoint() {
+  const octo = String(process.env.OCTO_CDP_URL || '').trim();
+  const dolphin = String(process.env.DOLPHIN_CDP_URL || '').trim();
+  // Old builds mirrored Dolphin CDP into OCTO_CDP_URL — never reuse that for Octo.
+  if (!octo) return '';
+  if (dolphin && octo === dolphin) return '';
+  return octo;
+}
+
+async function acceptEndpoint(endpoint, logger, meta = {}) {
+  const value = String(endpoint || '').trim();
+  if (!value) return '';
+  const alive = await cdpEndpointAlive(value);
+  if (!alive) {
+    logger.warn('Ignoring dead CDP endpoint', { endpoint: value, ...meta });
+    return '';
+  }
+  logger.info('Using live CDP endpoint', { endpoint: value, ...meta });
+  return value;
+}
+
+export async function discoverCdpUrl(config, logger) {
+  const provider = browserProvider(config);
+  logger.info('Browser provider for CDP discovery', {
+    provider,
+    configProvider: config.browserProvider || config.browser_type || '',
+    profileId: config.uuid || '',
+    profile: config.profile || '',
+  });
+
+  if (provider === 'dolphin') {
+    const wantedId = String(config.uuid || '').trim();
+    // Prefer FILE binding over process.env — parent always sets DOLPHIN_PROFILE_ID
+    // to the *wanted* id, which previously rebound another console's CDP.
+    let fileId = '';
+    let fileEndpoint = '';
+    try {
+      const envText = fs.existsSync('.env') ? fs.readFileSync('.env', 'utf8') : '';
+      fileId = (envText.match(/^DOLPHIN_PROFILE_ID=(.*)$/m)?.[1] || '').trim();
+      fileEndpoint = (envText.match(/^DOLPHIN_CDP_URL=(.*)$/m)?.[1] || '').trim();
+    } catch {
+      /* ignore */
+    }
+    const savedId = fileId || String(process.env.DOLPHIN_PROFILE_ID || '').trim();
+    const envEndpoint = (fileId && fileId === wantedId ? fileEndpoint : '')
+      || (String(process.env.DOLPHIN_PROFILE_ID || '').trim() === wantedId
+        ? String(process.env.DOLPHIN_CDP_URL || '').trim()
+        : '');
+    if (wantedId && savedId && wantedId !== savedId) {
+      logger.warn('Ignoring stale Dolphin CDP from another profile', {
+        wantedId,
+        savedId,
+        endpoint: fileEndpoint || process.env.DOLPHIN_CDP_URL || '',
+      });
+      return '';
+    }
+    if (!envEndpoint) {
+      logger.warn('No trusted Dolphin CDP for this profile', { wantedId, savedId: savedId || '—' });
+      return '';
+    }
+    if (envEndpoint && wantedId && !savedId) {
+      logger.warn('Ignoring unbound Dolphin CDP (no DOLPHIN_PROFILE_ID binding)', {
+        wantedId,
+        endpoint: envEndpoint,
+      });
+      return '';
+    }
+    return acceptEndpoint(envEndpoint, logger, {
+      provider: 'dolphin',
+      profileId: savedId || wantedId || 'unknown',
+    });
+  }
+
+  // Octo: prefer Local API active profile for THIS uuid, then live env CDP.
+  const localApi = String(process.env.OCTO_LOCAL_API || 'http://127.0.0.1:58888').replace(/\/+$/, '');
+  const wantedUuid = String(config.uuid || process.env.OCTO_PROFILE_UUID || '').replaceAll('-', '').toLowerCase();
+  try {
+    const response = await fetch(`${localApi}/api/profiles/active`, { signal: AbortSignal.timeout(8_000) });
+    if (response.ok) {
+      const payload = await response.json();
+      const profiles = Array.isArray(payload) ? payload : payload?.data || [];
+      const matched = profiles.find(
+        item => wantedUuid && String(item.uuid || '').replaceAll('-', '').toLowerCase() === wantedUuid,
+      );
+      if (matched) {
+        const endpoint = matched.ws_endpoint || matched.wsEndpoint || (matched.debug_port ? `http://127.0.0.1:${matched.debug_port}` : '');
+        const live = await acceptEndpoint(endpoint, logger, { provider: 'octo', uuid: matched.uuid, source: 'active-api' });
+        if (live) return live;
+      } else if (wantedUuid) {
+        logger.warn('Wanted Octo profile is not in active list', { wantedUuid, active: profiles.length });
+      }
+    } else {
+      logger.warn('Octo Local API active profiles request failed', { status: response.status });
+    }
+  } catch (error) {
+    logger.warn('Could not discover active Octo profile', { error: error?.message });
+  }
+
+  const envEndpoint = octoEnvEndpoint();
+  const savedOctoUuid = String(process.env.OCTO_PROFILE_UUID || '').replaceAll('-', '').toLowerCase();
+  if (envEndpoint && wantedUuid && savedOctoUuid && wantedUuid !== savedOctoUuid) {
+    logger.warn('Ignoring stale Octo CDP from another profile', {
+      wantedUuid,
+      savedOctoUuid,
+      endpoint: envEndpoint,
+    });
+    return '';
+  }
+  return acceptEndpoint(envEndpoint, logger, { provider: 'octo', source: 'env' });
+}
+
+export async function connectToBrowser(cdpUrl, config = {}) {
+  const providerLabel = browserProvider(config) === 'dolphin' ? 'Dolphin' : 'Octo';
   if (!cdpUrl) {
     throw makeError(
-      'Octo CDP endpoint is missing. Start the selected profile with debug_port or run npm run octo-start first.',
+      `${providerLabel} CDP endpoint is missing. `
+      + 'Профиль не открыт или открыт без automation/debug. '
+      + 'Откройте нужный профиль (кнопка «1. Открыть профиль») и повторите.',
       'CDP_URL_MISSING',
     );
   }
@@ -360,10 +539,10 @@ export async function connectToBrowser(cdpUrl) {
   try {
     browser = await chromium.connectOverCDP(cdpUrl, { timeout: 25_000 });
   } catch (error) {
-    throw makeError(`Cannot connect to Octo browser at ${cdpUrl}: ${error?.message}`, 'CDP_CONNECT_FAILED');
+    throw makeError(`Cannot connect to ${providerLabel} browser at ${cdpUrl}: ${error?.message}`, 'CDP_CONNECT_FAILED');
   }
   const context = browser.contexts()[0];
-  if (!context) throw makeError('Octo CDP connection has no browser context', 'CDP_CONTEXT_MISSING');
+  if (!context) throw makeError(`${providerLabel} CDP connection has no browser context`, 'CDP_CONTEXT_MISSING');
   let page = context.pages().find(item => item.url().includes('play.google.com/console')) || context.pages().find(item => !item.isClosed());
   if (!page) page = await context.newPage();
   page.setDefaultTimeout(DEFAULT_TIMEOUT);
@@ -387,7 +566,16 @@ export async function waitForPlayConsoleReady(page, timeout = 12_000) {
     'console-content [role="radio"]',
     'console-content [role="checkbox"]',
     'console-content button',
+    'console-content console-button-set button',
     'console-button-set button',
+    'main input[type="radio"]',
+    'main input[type="url"]',
+    'main input[type="email"]',
+    'main textarea',
+    '[role="main"] input[type="radio"]',
+    '[role="main"] input[type="url"]',
+    '[role="main"] input[type="email"]',
+    '[role="main"] textarea',
     'input[type="radio"]',
     'input[type="url"]',
     'input[type="email"]',
@@ -400,18 +588,48 @@ export async function waitForPlayConsoleReady(page, timeout = 12_000) {
     await waitForSpinnersHidden(page, Math.min(800, Math.max(200, deadline - Date.now())));
 
     const bodyText = await page.locator('body').innerText({ timeout: 800 }).catch(() => '');
-    const loading = /loading google play console/i.test(bodyText);
-    const interactive = await page.locator(interactiveSelector).first().isVisible().catch(() => false);
-    if (!loading && interactive) return true;
+    const mainText = await page.locator('console-content, main, [role="main"]').first().innerText({ timeout: 800 }).catch(() => '');
+    const loading = /loading google play console/i.test(mainText || bodyText);
+    const interactive = await page.locator(interactiveSelector).evaluateAll(elements => elements.some(element => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0
+        && rect.height > 0
+        && style.visibility !== 'hidden'
+        && style.display !== 'none';
+    })).catch(() => false);
+    // Play Console keeps hidden loading/a11y text in the DOM after the real form is usable.
+    // A visible form control is stronger readiness evidence than that stale text.
+    if (interactive) return true;
 
     if (!loading) {
-      const meaningful = bodyText.replace(footerPattern, '').replace(/loading google play console/ig, '').trim();
+      const meaningful = (mainText || bodyText).replace(footerPattern, '').replace(/loading google play console/ig, '').trim();
       if (meaningful.length > 80) return true;
     }
 
     await page.waitForTimeout(120);
   }
   return false;
+}
+
+async function sectionContentSignature(page) {
+  return page.locator('console-content, main, [role="main"]').evaluateAll(elements => {
+    const visible = elements.filter(element => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    });
+    const text = visible
+      .map(element => String(element.innerText || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join(' | ')
+      .slice(0, 600);
+    const controls = visible.reduce(
+      (total, element) => total + element.querySelectorAll('input, textarea, button, [role="radio"], [role="checkbox"]').length,
+      0,
+    );
+    return `${document.title}|${controls}|${text}`;
+  }).catch(() => '');
 }
 
 export async function waitForUi(page, { timeout = 12_000, settle = 250, mode = 'full' } = {}) {
@@ -496,6 +714,70 @@ export async function captureDiagnostics(page, runDir, artifacts, label, error, 
   return { screenshotFile, htmlFile, controlsFile };
 }
 
+function isPlayConsoleSignedOut(url, body = '') {
+  const currentUrl = String(url || '');
+  const text = String(body || '');
+  if (/accounts\.google\.com|\/signin/i.test(currentUrl)) return true;
+  if (/play\.google\.com\/console\/about\/?/i.test(currentUrl)) return true;
+  if (/sign in to continue|войдите в аккаунт|create a developer account/i.test(text)) return true;
+  return false;
+}
+
+function isPlayConsoleReady(url) {
+  const currentUrl = String(url || '');
+  if (!/play\.google\.com\/console/i.test(currentUrl)) return false;
+  if (/play\.google\.com\/console\/about\/?/i.test(currentUrl)) return false;
+  // Signed-in console: developer home or deep app routes.
+  return /\/developers\/|\/u\/\d+\/(developers|apps)\//i.test(currentUrl);
+}
+
+function extractDeveloperIdFromUrl(url) {
+  const match = String(url || '').match(/\/developers\/(\d+)/);
+  return match ? match[1] : '';
+}
+
+export async function waitForGoogleLogin(page, logger, {
+  timeoutMs = 180_000,
+  targetUrl = 'https://play.google.com/console',
+} = {}) {
+  const deadline = Date.now() + timeoutMs;
+  logger.warn('Google login required in the antidetect profile. Log in manually in the opened browser...', {
+    timeoutSec: Math.round(timeoutMs / 1000),
+    targetUrl,
+  });
+  logger.warn('Профиль НЕ закрываем. Войдите в Google в этом же окне Dolphin/Octo.');
+  try {
+    if (!page.isClosed()) {
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {});
+    }
+  } catch (error) {
+    logger.warn('Could not navigate to login page', { error: error?.message });
+  }
+  while (Date.now() < deadline) {
+    try {
+      if (page.isClosed()) {
+        logger.warn('Browser page closed while waiting for Google login — leaving profile alone, failing wait.');
+        return false;
+      }
+      const currentUrl = page.url();
+      const body = await page.locator('body').innerText({ timeout: 3_000 }).catch(() => '');
+      if (!isPlayConsoleSignedOut(currentUrl, body) && isPlayConsoleReady(currentUrl)) {
+        logger.ok('Google session detected', { currentUrl });
+        return true;
+      }
+      await page.waitForTimeout(2_000);
+    } catch (error) {
+      const message = String(error?.message || error);
+      if (/has been closed|Target closed|browser has been closed/i.test(message)) {
+        logger.warn('Browser disconnected while waiting for login (profile left as-is)', { error: message });
+        return false;
+      }
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+    }
+  }
+  return false;
+}
+
 export async function browserPreflight(page, config, logger, artifacts) {
   const url = 'https://play.google.com/console';
   logger.info('Preflight: checking Play Console connectivity', { url });
@@ -507,25 +789,55 @@ export async function browserPreflight(page, config, logger, artifacts) {
   }
   await waitForUi(page, { timeout: 15_000 });
   await artifacts.screenshot(page, 'preflight_play_console', config.screenshots, false);
-  const currentUrl = page.url();
-  const title = await page.title().catch(() => '');
-  const body = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '');
+  let currentUrl = page.url();
+  let title = await page.title().catch(() => '');
+  let body = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '');
   const evidence = `${navigationError}\n${currentUrl}\n${title}\n${body}`;
   if (/ERR_PROXY|No Internet|proxy server|site can['’]?t be reached|DNS_PROBE|ERR_TUNNEL/i.test(evidence)) {
-    throw makeError('Play Console is unreachable inside the Octo profile. Check the profile proxy/network.', 'PLAY_CONSOLE_NETWORK');
+    throw makeError('Play Console is unreachable inside the browser profile. Check the profile proxy/network.', 'PLAY_CONSOLE_NETWORK');
   }
-  if (/accounts\.google\.com|\/signin/i.test(currentUrl) || /sign in to continue|войдите в аккаунт/i.test(body)) {
-    throw makeError('The Octo profile is not signed in to the required Google account.', 'PLAY_CONSOLE_AUTH');
+
+  if (isPlayConsoleSignedOut(currentUrl, body) || !isPlayConsoleReady(currentUrl)) {
+    const waited = await waitForGoogleLogin(page, logger, {
+      timeoutMs: numberValue(config.authWaitMs, 180_000, 30_000, 900_000),
+      targetUrl: url,
+    });
+    currentUrl = page.url();
+    title = await page.title().catch(() => '');
+    body = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '');
+    await artifacts.screenshot(page, 'preflight_after_login_wait', config.screenshots, false);
+    if (!waited || isPlayConsoleSignedOut(currentUrl, body) || !isPlayConsoleReady(currentUrl)) {
+      throw makeError(
+        'В профиле Dolphin/Octo нет входа в Google Play Console. Войдите в нужный Google-аккаунт в открытом браузере и перезапустите.',
+        'PLAY_CONSOLE_AUTH',
+      );
+    }
   }
+
   if (!/play\.google\.com\/console/i.test(currentUrl)) {
     throw makeError(`Preflight ended on an unexpected URL: ${currentUrl}`, 'PLAY_CONSOLE_REDIRECT');
   }
-  logger.ok('Preflight OK', { currentUrl, title });
+
+  // Guard against attaching to the wrong Dolphin/Octo profile (wrong Google account / console).
+  const expectedDeveloperId = String(config.developerId || '').trim();
+  const actualDeveloperId = extractDeveloperIdFromUrl(currentUrl);
+  if (expectedDeveloperId && actualDeveloperId && expectedDeveloperId !== actualDeveloperId) {
+    throw makeError(
+      `Открыт чужой Play Console: в браузере developers/${actualDeveloperId}, а в задаче нужен ${expectedDeveloperId}. `
+      + 'Закройте неверный профиль Dolphin/Octo и запустите нужный заново (не продолжаем, чтобы не заполнить чужую консоль).',
+      'PLAY_CONSOLE_WRONG_ACCOUNT',
+      { expectedDeveloperId, actualDeveloperId, currentUrl },
+    );
+  }
+
+  logger.ok('Preflight OK', { currentUrl, title, developerId: actualDeveloperId || expectedDeveloperId || undefined });
 }
 
 export async function openSection(page, config, route, section, ctx, options = {}) {
   const url = `${appBase(config)}/${String(route).replace(/^\/+/, '')}`;
   const expectedPath = String(route).replace(/^\/+/, '').split('?')[0];
+  const previousUrl = page.url();
+  const previousSignature = await sectionContentSignature(page);
   ctx.logger.info('Open section', { section, url });
   let reached = false;
   let lastError;
@@ -554,29 +866,42 @@ export async function openSection(page, config, route, section, ctx, options = {
       { section, url, actualUrl: page.url() },
     );
   }
-  let ready = await waitForUi(page, { mode: 'navigation', timeout: 30_000, settle: 120 });
-  if (!ready) {
-    ctx.logger.warn('Section UI did not become interactive; reloading once', { section, actualUrl: page.url() });
-    await page.reload({ waitUntil: 'commit', timeout: 20_000 }).catch(() => {});
-    ready = await waitForUi(page, { mode: 'navigation', timeout: 30_000, settle: 120 });
-  }
-  if (!ready) {
-    throw makeError(`Section UI did not load: ${section}`, 'SECTION_NOT_READY', { section, url, actualUrl: page.url() });
+  if (previousUrl !== page.url() && previousSignature) {
+    const transitionDeadline = Date.now() + 10_000;
+    while (Date.now() < transitionDeadline) {
+      const currentSignature = await sectionContentSignature(page);
+      if (currentSignature && currentSignature !== previousSignature) break;
+      await page.waitForTimeout(100);
+    }
   }
   if (options.reload) {
     ctx.logger.info('Reload section page', { section, url: page.url() });
     try {
       await page.reload({ waitUntil: 'commit', timeout: 20_000 });
     } catch (error) {
-      ctx.logger.warn('Reload timeout; waiting for UI anyway', { section, error: error?.message });
-    }
-    ready = await waitForUi(page, { mode: 'navigation', timeout: 30_000, settle: 120 });
-    if (!ready) {
-      throw makeError(`Reloaded section UI did not load: ${section}`, 'SECTION_NOT_READY', { section, url, actualUrl: page.url() });
+      ctx.logger.warn('Reload timeout; checking the rendered UI', { section, error: error?.message });
     }
   }
-  if (/accounts\.google\.com|\/signin/i.test(page.url())) {
-    throw makeError('Google session expired while opening a section', 'PLAY_CONSOLE_AUTH');
+
+  let ready = await waitForUi(page, { mode: 'navigation', timeout: 15_000, settle: 80 });
+  if (!ready) {
+    ctx.logger.warn('Section UI did not become interactive; reloading once', { section, actualUrl: page.url() });
+    await page.reload({ waitUntil: 'commit', timeout: 20_000 }).catch(() => {});
+    ready = await waitForUi(page, { mode: 'navigation', timeout: 15_000, settle: 80 });
+  }
+  if (!ready) {
+    throw makeError(`Section UI did not load: ${section}`, 'SECTION_NOT_READY', { section, url, actualUrl: page.url() });
+  }
+  if (isPlayConsoleSignedOut(page.url())) {
+    const waited = await waitForGoogleLogin(page, ctx.logger, {
+      timeoutMs: numberValue(config.authWaitMs, 180_000, 30_000, 900_000),
+      targetUrl: url,
+    });
+    if (!waited || isPlayConsoleSignedOut(page.url())) {
+      throw makeError('Google session expired while opening a section. Log in in the opened browser and retry.', 'PLAY_CONSOLE_AUTH');
+    }
+    await page.goto(url, { waitUntil: 'commit', timeout: NAVIGATION_TIMEOUT }).catch(() => {});
+    await waitForUi(page, { mode: 'navigation', timeout: 15_000, settle: 80 });
   }
   if (config.screenshots) await ctx.artifacts.screenshot(page, `${section}_before`, true, true);
   return url;

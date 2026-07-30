@@ -21,10 +21,40 @@ from urllib.parse import urlparse
 import requests
 from bs4 import BeautifulSoup
 
-from ui.theme import StyleManager, ToastNotification
-from ui.dashboard import DashboardList, StatCardsBar
-from ui.upload_statistics import UploadStatisticsWindow
-from ui.automation import maximize_toplevel
+from services.antidetect import (
+    BROWSER_DOLPHIN,
+    BROWSER_OCTO,
+    browser_label,
+    clear_dolphin_cdp_env,
+    detect_browser_type,
+    dolphin_cdp_alive,
+    ensure_dolphin_attach_ready,
+    extract_browser_from_row,
+    extract_dolphin_id_from_page,
+    fetch_dolphin_id_by_profile,
+    is_valid_profile_id,
+    normalize_browser_type,
+    normalize_profile_id,
+    open_console_in_dolphin,
+    read_dolphin_cdp_env,
+)
+from services.console_list import sync_console_panels, targets_to_rows
+from services.import_history import append_import_event, format_history_text
+from services.parsers import (
+    UUID_RE,
+    classify_upload_outcome,
+    count_uploads_in_window,
+    is_blocked_status,
+    normalize_status,
+    normalize_timestamp,
+    normalize_uuid,
+    parse_crm_upload_date,
+    parse_play_console_url,
+)
+from ui.theme import SoftButton, StyleManager, ToastNotification
+from ui.dashboard import DashboardAnalytics, DashboardList, StatCardsBar
+from ui.upload_statistics import UploadStatisticsPanel
+from ui.icons import IconStore
 
 
 CONFIG_PATH = Path("site_config.json")
@@ -32,7 +62,6 @@ LEGACY_CONFIG_PATH = Path("config.json")
 STATS_CACHE_PATH = Path("data") / "statistics_cache.sqlite3"
 APP_LINK_RE = re.compile(r"/store/apps/details\?id=([A-Za-z0-9._]+)")
 PROFILE_RE = re.compile(r"\b[A-Z0-9][A-Z0-9_-]*_[A-Z]{2}_\d{2}\.\d{2}\.\d{4}\.\d{2}\b")
-UUID_RE = re.compile(r"\b(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.IGNORECASE)
 _THREAD_STATE = threading.local()
 
 
@@ -49,6 +78,11 @@ class Config:
     octo_api_token: str
     octo_cloud_api_base: str
     octo_cloud_api_fallbacks: list[str]
+    dolphin_command_template: str = ""
+    dolphin_local_api: str = "http://127.0.0.1:3001/v1.0"
+    dolphin_id_by_profile: dict[str, str] | None = None
+    dolphin_api_token: str = ""
+    dolphin_cloud_api_base: str = "https://dolphin-anty-api.com"
 
 
 @dataclass
@@ -66,7 +100,9 @@ class CheckTarget:
     uuid: str = "—"
     octo_status: str = "—"
     uploaded_at: str = ""
+    moderation_sent_at: str = ""
     last_checked_at: str = ""
+    browser_type: str = BROWSER_OCTO
 
 
 @dataclass
@@ -81,18 +117,18 @@ class CheckResult:
 
 @dataclass
 class StatisticsDataset:
-    records: list[dict[str, object]]
+    dashboard: dict[str, object]
     source: str
     synced_at: str
+
+    @property
+    def records(self) -> list[dict[str, object]]:
+        """Legacy alias — efficiency dashboard does not use per-console rows."""
+        return []
 
 
 def now_timestamp() -> str:
     return datetime.now().strftime("%d.%m.%Y %H:%M")
-
-
-def normalize_timestamp(value: str) -> str:
-    text = str(value or "").strip()
-    return text if text else ""
 
 
 def extract_crm_upload_date(cell) -> str:
@@ -120,41 +156,6 @@ def extract_crm_pipeline_date(cell, field: str, label: str) -> str:
         return match.group(1)
 
     return ""
-
-
-def parse_crm_upload_date(value: str) -> date | None:
-    """Parse dates emitted by the CRM table without guessing a missing year."""
-    text = str(value or "").strip()
-    for pattern in ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y"):
-        try:
-            return datetime.strptime(text, pattern).date()
-        except ValueError:
-            continue
-    return None
-
-
-def classify_upload_outcome(status: str) -> str:
-    """Map only clearly recognizable CRM statuses; leave the rest visible as 'Другое'."""
-    normalized = normalize_status(status)
-    if any(word in normalized for word in ("бан", "block", "blocked", "suspend", "disabled", "отлет", "отлёт")):
-        return "Бан"
-    if "апел" in normalized or "appeal" in normalized:
-        return "Апелляция"
-    if "модер" in normalized or "review" in normalized:
-        return "На модерации"
-    if "публикац" in normalized or "to publication" in normalized:
-        return "В публикацию"
-    return "Другое"
-
-
-PLAY_CONSOLE_IDS_RE = re.compile(r"/developers/(?P<developerId>\d+)/app/(?P<appId>\d+)", re.IGNORECASE)
-
-
-def parse_play_console_url(value: str) -> tuple[str, str] | None:
-    match = PLAY_CONSOLE_IDS_RE.search(str(value or "").strip())
-    if not match:
-        return None
-    return match.group("developerId"), match.group("appId")
 
 
 def is_play_store_dev_url(value: str) -> bool:
@@ -233,7 +234,7 @@ def load_config() -> Config:
         blocked_statuses=data.get("blocked_statuses", []),
         octo_command_template=data.get("octo_command_template", ""),
         octo_local_api=data.get("octo_local_api", "http://127.0.0.1:58888/api/profiles/start"),
-        octo_uuid_by_profile=data.get("octo_uuid_by_profile", {}),
+        octo_uuid_by_profile=data.get("octo_uuid_by_profile", {}) or {},
         octo_api_token=data.get("octo_api_token", ""),
         octo_cloud_api_base=data.get("octo_cloud_api_base", "https://app.octobrowser.net/api/v2/automation"),
         octo_cloud_api_fallbacks=data.get(
@@ -244,18 +245,12 @@ def load_config() -> Config:
                 "https://app.octobrowser-mirror1.org/api/v2/automation",
             ],
         ),
+        dolphin_command_template=data.get("dolphin_command_template", ""),
+        dolphin_local_api=data.get("dolphin_local_api", "http://127.0.0.1:3001/v1.0"),
+        dolphin_id_by_profile=data.get("dolphin_id_by_profile", {}) or {},
+        dolphin_api_token=data.get("dolphin_api_token", ""),
+        dolphin_cloud_api_base=data.get("dolphin_cloud_api_base", "https://dolphin-anty-api.com"),
     )
-
-
-def normalize_status(value: str) -> str:
-    value = value.replace(".", " ")
-    return re.sub(r"\s+", " ", value.strip().lower())
-
-
-def is_blocked_status(status: str, blocked_statuses: list[str]) -> bool:
-    normalized = normalize_status(status)
-    blocked = {normalize_status(item) for item in blocked_statuses}
-    return normalized in blocked
 
 
 def make_session() -> requests.Session:
@@ -314,6 +309,45 @@ def login_to_admin(session: requests.Session, config: Config) -> None:
     response.raise_for_status()
 
 
+def _crm_table_island_name(page_html: str) -> str | None:
+    """Livewire 4 wraps the Filament table in a named island (mode=skip on parent updates)."""
+    preferred = ("pipeline-table", "warehouse-table", "table")
+    names = re.findall(
+        r"FRAGMENT:type=island\|name=([^|]+)\|token=[^|]+\|mode=",
+        page_html or "",
+    )
+    for name in preferred:
+        if name in names:
+            return name
+    for name in names:
+        if "table" in name.lower():
+            return name
+    return names[0] if names else None
+
+
+def _crm_max_records_per_page(soup: BeautifulSoup, requested: str) -> str:
+    """Clamp to the largest option offered by Filament's per-page select."""
+    values: list[int] = []
+    for select in soup.select('select[wire\\:model\\.live="tableRecordsPerPage"], select[wire\\:model="tableRecordsPerPage"]'):
+        for option in select.select("option[value]"):
+            raw = str(option.get("value") or "").strip()
+            if raw.isdigit():
+                values.append(int(raw))
+    if not values:
+        return requested
+    try:
+        want = int(str(requested).strip())
+    except ValueError:
+        want = max(values)
+    return str(min(max(values), max(want, min(values))))
+
+
+def _html_has_crm_table_rows(html_text: str) -> bool:
+    if not html_text:
+        return False
+    return bool(BeautifulSoup(html_text, "html.parser").select("table tbody tr"))
+
+
 def expand_table_records(session: requests.Session, page_html: str, page_url: str, per_page: str = "500") -> str:
     soup = BeautifulSoup(page_html, "html.parser")
     csrf = soup.select_one('meta[name="csrf-token"]')
@@ -328,13 +362,26 @@ def expand_table_records(session: requests.Session, page_html: str, page_url: st
     if not csrf or not component or not script:
         return page_html
 
+    per_page = _crm_max_records_per_page(soup, per_page)
+    island_name = _crm_table_island_name(page_html)
+    calls: list[dict[str, object]] = []
+    if island_name:
+        # Parent re-renders skip the table island; scope $set like the browser wire:model.live.
+        calls = [
+            {
+                "method": "$set",
+                "params": [],
+                "metadata": {"island": {"name": island_name, "mode": "morph"}},
+            }
+        ]
+
     payload = {
         "_token": csrf["content"],
         "components": [
             {
                 "snapshot": html.unescape(component["wire:snapshot"]),
                 "updates": {"tableRecordsPerPage": per_page},
-                "calls": [],
+                "calls": calls,
             }
         ],
     }
@@ -353,7 +400,19 @@ def expand_table_records(session: requests.Session, page_html: str, page_url: st
     response.raise_for_status()
 
     data = response.json()
-    return data["components"][0].get("effects", {}).get("html") or page_html
+    effects = (data.get("components") or [{}])[0].get("effects") or {}
+    fragments = effects.get("islandFragments") or []
+    if isinstance(fragments, list) and fragments:
+        expanded = "\n".join(fragment for fragment in fragments if isinstance(fragment, str))
+        if _html_has_crm_table_rows(expanded):
+            return expanded
+
+    expanded = effects.get("html") or ""
+    if _html_has_crm_table_rows(expanded):
+        return expanded
+
+    # CRM may return an empty shell (island mode=skip) — keep the original page table.
+    return page_html
 
 
 def extract_uuid_from_modal(modal_html: str) -> str:
@@ -388,6 +447,44 @@ def extract_octo_uuid_from_console_page(page_html: str) -> str:
     return "—"
 
 
+def extract_profile_id_from_console_page(page_html: str, browser_type: str) -> str:
+    provider = normalize_browser_type(browser_type)
+    if provider == BROWSER_DOLPHIN:
+        return extract_dolphin_id_from_page(page_html)
+    return extract_octo_uuid_from_console_page(page_html)
+
+
+def _livewire_effects_html(effects: object) -> str:
+    """Join html / island fragments / partials from a Livewire effects payload."""
+    if not isinstance(effects, dict):
+        return ""
+    parts: list[str] = []
+    html_part = effects.get("html")
+    if isinstance(html_part, str) and html_part.strip():
+        parts.append(html_part)
+    for fragment in effects.get("islandFragments") or []:
+        if isinstance(fragment, str) and fragment.strip():
+            parts.append(fragment)
+    partials = effects.get("partials")
+    if isinstance(partials, dict):
+        for value in partials.values():
+            if isinstance(value, str) and value.strip():
+                parts.append(value)
+    elif isinstance(partials, list):
+        for value in partials:
+            if isinstance(value, str) and value.strip():
+                parts.append(value)
+    return "\n".join(parts)
+
+
+def _livewire_console_id_param(console_id: str):
+    text = str(console_id or "").strip()
+    match = re.match(r"^(\d+)", text)
+    if match:
+        return int(match.group(1))
+    return text
+
+
 def enrich_targets_with_uuid(session: requests.Session, page_html: str, page_url: str, targets: list[CheckTarget]) -> None:
     soup = BeautifulSoup(page_html, "html.parser")
     csrf = soup.select_one('meta[name="csrf-token"]')
@@ -405,6 +502,9 @@ def enrich_targets_with_uuid(session: requests.Session, page_html: str, page_url
     csrf_token = csrf["content"]
 
     for target in targets:
+        console_id_param = _livewire_console_id_param(target.console_id)
+        if str(target.console_id).strip() != str(console_id_param):
+            target.console_id = str(console_id_param)
         payload = {
             "_token": csrf_token,
             "components": [
@@ -415,7 +515,7 @@ def enrich_targets_with_uuid(session: requests.Session, page_html: str, page_url
                         {
                             "path": "",
                             "method": "selectConsole",
-                            "params": [target.console_id],
+                            "params": [console_id_param],
                         }
                     ],
                 }
@@ -439,13 +539,50 @@ def enrich_targets_with_uuid(session: requests.Session, page_html: str, page_url
             component_response = data["components"][0]
             snapshot = component_response.get("snapshot", snapshot)
             effects = component_response.get("effects", {})
-            if isinstance(effects, dict):
-                page_html = effects.get("html") or effects.get("partials", {}).get("action-modals", "")
+            detail_html = _livewire_effects_html(effects)
+            extracted_octo = extract_octo_uuid_from_console_page(detail_html)
+            extracted_dolphin = extract_dolphin_id_from_page(detail_html)
+            if detail_html and ("dolphin" in detail_html.lower() or "octo uuid" in detail_html.lower() or "profile uuid octo" in detail_html.lower()):
+                target.browser_type = detect_browser_type(
+                    profile=target.profile,
+                    profile_id=extracted_dolphin if extracted_dolphin != "—" else extracted_octo,
+                    page_html=detail_html,
+                    explicit=target.browser_type,
+                )
             else:
-                page_html = ""
-            target.uuid = extract_octo_uuid_from_console_page(page_html)
+                target.browser_type = detect_browser_type(
+                    profile=target.profile,
+                    profile_id=target.uuid if target.uuid != "—" else "",
+                    explicit=target.browser_type,
+                )
+            preferred_id = extracted_dolphin if target.browser_type == BROWSER_DOLPHIN else extracted_octo
+            if preferred_id and preferred_id != "—":
+                target.uuid = preferred_id
+            else:
+                target.uuid = extract_profile_id_from_console_page(detail_html, target.browser_type)
         except Exception:
-            target.uuid = "—"
+            if not target.uuid or target.uuid == "—":
+                target.uuid = "—"
+
+
+def _octo_local_base(local_api: str) -> str:
+    base = str(local_api or "http://127.0.0.1:58888").rstrip("/")
+    return re.sub(r"/api/profiles(?:/start)?/?$", "", base, flags=re.IGNORECASE) or "http://127.0.0.1:58888"
+
+
+def _octo_active_profile(local_api: str, uuid: str) -> dict | None:
+    try:
+        response = requests.get(f"{_octo_local_base(local_api)}/api/profiles/active", timeout=8)
+        response.raise_for_status()
+        payload = response.json()
+        profiles = payload if isinstance(payload, list) else payload.get("data", [])
+        wanted = str(uuid or "").replace("-", "").lower()
+        for item in profiles or []:
+            if str(item.get("uuid") or "").replace("-", "").lower() == wanted:
+                return item if isinstance(item, dict) else None
+    except Exception:
+        return None
+    return None
 
 
 def open_console_in_octo(target: CheckTarget, command_template: str, local_api: str) -> tuple[bool, str]:
@@ -458,32 +595,103 @@ def open_console_in_octo(target: CheckTarget, command_template: str, local_api: 
             subprocess.Popen(command, shell=True)
             return True, "Открыто в Octo"
 
+        active = _octo_active_profile(local_api, target.uuid)
+        if active:
+            port = active.get("debug_port")
+            if port:
+                return True, f"Уже запущено в Octo (port {port})"
+            return True, "Уже запущено в Octo"
+
         response = requests.post(
             local_api,
-            json={"uuid": target.uuid, "headless": False, "debug_port": True},
-            timeout=25,
+            json={
+                "uuid": target.uuid,
+                "headless": False,
+                "debug_port": True,
+                "only_local": True,
+                "flags": [],
+                "timeout": 120,
+            },
+            timeout=125,
         )
-        response.raise_for_status()
-        data = response.json()
+        data = {}
+        try:
+            data = response.json() if response.content else {}
+        except Exception:
+            data = {}
+
+        if response.status_code >= 400:
+            code = str(data.get("code") or "")
+            error_text = str(data.get("error") or data.get("message") or response.text or response.reason)
+            if "already_started" in code or "already started" in error_text.lower():
+                return True, "Уже запущено в Octo"
+            return False, f"Octo API: {error_text}"
+
         if data.get("error"):
-            return False, f"Octo API: {data.get('error')}"
+            error_text = str(data.get("error"))
+            if "already started" in error_text.lower():
+                return True, "Уже запущено в Octo"
+            return False, f"Octo API: {error_text}"
         debug_port = data.get("debug_port")
-        return True, f"Запущено в Octo (port {debug_port})"
+        return True, f"Запущено в Octo (port {debug_port})" if debug_port else "Запущено в Octo"
     except requests.RequestException as error:
         return False, f"Octo API недоступен: {error}"
     except Exception as error:
         return False, f"Ошибка: {error}"
 
 
+def open_console_in_browser(target: CheckTarget, config: Config, *, force_start: bool = True) -> tuple[bool, str]:
+    provider = normalize_browser_type(getattr(target, "browser_type", BROWSER_OCTO))
+    target.browser_type = provider
+    if provider == BROWSER_DOLPHIN:
+        # force_start: always hit Dolphin Local API — never trust a zombie CDP in .env.
+        return open_console_in_dolphin(
+            target.uuid,
+            local_api=config.dolphin_local_api,
+            token=config.dolphin_api_token,
+            command_template=config.dolphin_command_template,
+            url=target.url,
+            profile=target.profile,
+            automation=True,
+            force_start=force_start,
+        )
+    return open_console_in_octo(target, config.octo_command_template, config.octo_local_api)
+
+
 def resolve_target_uuid(target: CheckTarget, config: Config) -> str:
+    provider = normalize_browser_type(getattr(target, "browser_type", BROWSER_OCTO))
+    if target.uuid and target.uuid != "—":
+        normalized = normalize_profile_id(target.uuid, provider)
+        if normalized != "—":
+            return normalized
+
+    if provider == BROWSER_DOLPHIN:
+        mapping = config.dolphin_id_by_profile or {}
+        by_profile = mapping.get(target.profile, "")
+        return normalize_profile_id(by_profile, BROWSER_DOLPHIN)
+
+    by_profile = (config.octo_uuid_by_profile or {}).get(target.profile, "")
+    if by_profile:
+        return normalize_profile_id(by_profile.strip(), BROWSER_OCTO)
+    return "—"
+
+
+def resolve_target_profile_id(target: CheckTarget, config: Config, cache: dict[str, str]) -> str:
+    """Resolve Octo UUID or Dolphin ID depending on CRM browser type."""
+    target.browser_type = normalize_browser_type(getattr(target, "browser_type", "")) or detect_browser_type(profile=target.profile)
+    target.uuid = resolve_target_uuid(target, config)
     if target.uuid != "—":
         return target.uuid
-
-    by_profile = config.octo_uuid_by_profile.get(target.profile, "")
-    if by_profile:
-        return by_profile.strip()
-
-    return "—"
+    if target.browser_type == BROWSER_DOLPHIN:
+        target.uuid = fetch_dolphin_id_by_profile(
+            target.profile,
+            config.dolphin_api_token,
+            config.dolphin_cloud_api_base,
+            cache,
+        )
+    else:
+        target.uuid = fetch_octo_uuid_by_profile(target.profile, config, cache)
+    return target.uuid
 
 
 def fetch_octo_uuid_by_profile(profile: str, config: Config, cache: dict[str, str]) -> str:
@@ -626,10 +834,37 @@ def get_crm_table_cell(row, data_column: str, fallback_index: int | None = None)
     cell = row.select_one(f'td[data-column="{data_column}"]')
     if cell is not None:
         return cell
+    css_name = str(data_column).replace("_", "-")
+    cell = row.select_one(f"td.fi-ta-cell-{css_name}")
+    if cell is not None:
+        return cell
+    cell = row.select_one(f'td[wire\\:key$=".column.{data_column}"], td[wire\\:key*=".column.{data_column}"]')
+    if cell is not None:
+        return cell
     cells = row.select("td")
     if fallback_index is not None and len(cells) > fallback_index:
         return cells[fallback_index]
     return None
+
+
+def extract_crm_console_id(id_cell) -> str:
+    """CRM ID column now includes GEO badges (`1506 CZ`); Livewire needs the numeric record id."""
+    if id_cell is None:
+        return ""
+    key = str(id_cell.get("wire:key") or "")
+    match = re.search(r"\.record\.(\d+)\.column\.", key)
+    if match:
+        return match.group(1)
+    text = id_cell.get_text(" ", strip=True)
+    match = re.match(r"^(\d+)", text)
+    return match.group(1) if match else text
+
+
+def _crm_upload_status_cell(row):
+    return (
+        get_crm_table_cell(row, "app_upload_status")
+        or get_crm_table_cell(row, "operational_status", 3)
+    )
 
 
 def parse_consoles(html_text: str, blocked_statuses: list[str]) -> list[CheckTarget]:
@@ -643,14 +878,24 @@ def parse_consoles(html_text: str, blocked_statuses: list[str]) -> list[CheckTar
 
         id_cell = get_crm_table_cell(row, "id", 1)
         console_cell = get_crm_table_cell(row, "app_upload_console_link", 2)
-        status_cell = get_crm_table_cell(row, "app_upload_status", 4)
-        dates_cell = get_crm_table_cell(row, "app_upload_dates", 7)
+        status_cell = _crm_upload_status_cell(row)
+        dates_cell = get_crm_table_cell(row, "app_upload_dates", 9)
         if id_cell is None or console_cell is None:
             continue
-        console_id = id_cell.get_text(" ", strip=True)
+        console_id = extract_crm_console_id(id_cell)
+        if not console_id:
+            continue
         console_text = console_cell.get_text(" ", strip=True)
         upload_status = status_cell.get_text(" ", strip=True) if status_cell else ""
         uploaded_at = extract_crm_upload_date(dates_cell)
+        moderation_sent_at = extract_crm_pipeline_date(
+            dates_cell, "app_moderation_sent_at", "В модерку"
+        )
+        profile = extract_profile(console_text, console_id)
+        browser_type = detect_browser_type(
+            profile=profile,
+            browser_cell_text=extract_browser_from_row(row),
+        )
 
         if is_blocked_status(upload_status, blocked_statuses):
             continue
@@ -669,10 +914,12 @@ def parse_consoles(html_text: str, blocked_statuses: list[str]) -> list[CheckTar
         targets.append(
             CheckTarget(
                 url=link,
-                profile=extract_profile(console_text, console_id),
+                profile=profile,
                 console_id=console_id,
                 upload_status=upload_status,
                 uploaded_at=uploaded_at,
+                moderation_sent_at=moderation_sent_at,
+                browser_type=browser_type,
             )
         )
 
@@ -690,13 +937,15 @@ def parse_upload_statistics_records(html_text: str) -> list[dict[str, object]]:
             continue
         id_cell = get_crm_table_cell(row, "id", 1)
         console_cell = get_crm_table_cell(row, "app_upload_console_link", 2)
-        status_cell = get_crm_table_cell(row, "app_upload_status", 4)
-        dates_cell = get_crm_table_cell(row, "app_upload_dates", 7)
-        geo_cell = get_crm_table_cell(row, "geo", 3)
-        responsible_cell = get_crm_table_cell(row, "app_upload_responsible", 8)
+        status_cell = _crm_upload_status_cell(row)
+        dates_cell = get_crm_table_cell(row, "app_upload_dates", 9)
+        geo_cell = get_crm_table_cell(row, "geo")
+        responsible_cell = get_crm_table_cell(row, "app_upload_responsible")
         if id_cell is None:
             continue
-        console_id = id_cell.get_text(" ", strip=True)
+        console_id = extract_crm_console_id(id_cell)
+        if not console_id:
+            continue
         status = status_cell.get_text(" ", strip=True) if status_cell else ""
         uploaded_at = extract_crm_upload_date(dates_cell)
         uploaded_on = parse_crm_upload_date(uploaded_at)
@@ -709,6 +958,10 @@ def parse_upload_statistics_records(html_text: str) -> list[dict[str, object]]:
         if key in seen:
             continue
         seen.add(key)
+        geo_text = geo_cell.get_text(" ", strip=True) if geo_cell else ""
+        if not geo_text:
+            # GEO badge is rendered inside the ID column on newer CRM layouts.
+            geo_text = re.sub(r"^\d+\s*", "", id_cell.get_text(" ", strip=True)).strip()
         records.append(
             {
                 "console_id": console_id,
@@ -718,7 +971,7 @@ def parse_upload_statistics_records(html_text: str) -> list[dict[str, object]]:
                 "uploaded_on": uploaded_on,
                 "status": status or "Без статуса",
                 "outcome": classify_upload_outcome(status),
-                "geo": geo_cell.get_text(" ", strip=True) if geo_cell else "—",
+                "geo": geo_text or "—",
                 "responsible": responsible_cell.get_text(" ", strip=True) if responsible_cell else "Не назначен",
                 "moderation_on": moderation_on,
                 "url": next((a.get("href", "") for a in (console_cell.select("a[href]") if console_cell else []) if "play.google.com" in a.get("href", "")), ""),
@@ -741,7 +994,7 @@ def parse_warehouse_publications(html_text: str) -> list[dict[str, object]]:
         warehouse_status = normalize_status(status_cell.get_text(" ", strip=True))
         if "с прилой" not in warehouse_status and "с прилой" not in warehouse_status.replace("·", " "):
             continue
-        console_id = id_cell.get_text(" ", strip=True)
+        console_id = extract_crm_console_id(id_cell) or id_cell.get_text(" ", strip=True)
         profile = extract_profile(console_cell.get_text(" ", strip=True), console_id).casefold()
         uploaded_at = extract_crm_pipeline_date(dates_cell, "app_published_at", "Залита")
         uploaded_on = parse_crm_upload_date(uploaded_at)
@@ -782,27 +1035,28 @@ def load_consoles_from_site() -> list[CheckTarget]:
     return targets
 
 
-def _save_statistics_cache(records: list[dict[str, object]]) -> str:
-    """Atomically replace the local statistics snapshot after a successful CRM sync."""
-    if not records:
-        raise RuntimeError("CRM вернула пустой набор статистики — кэш не перезаписан")
+def _save_statistics_cache(dashboard: dict[str, object]) -> str:
+    """Atomically replace the local efficiency-dashboard snapshot."""
+    if not dashboard or not (dashboard.get("cards") or dashboard.get("blocks")):
+        raise RuntimeError("CRM вернула пустой дашборд эффективности — кэш не перезаписан")
     STATS_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     synced_at = now_timestamp()
-
-    def serialize(value):
-        return value.isoformat() if isinstance(value, date) else value
 
     with sqlite3.connect(STATS_CACHE_PATH) as connection:
         connection.execute("CREATE TABLE IF NOT EXISTS statistics_snapshot (payload TEXT NOT NULL)")
         connection.execute("CREATE TABLE IF NOT EXISTS statistics_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         connection.execute("DELETE FROM statistics_snapshot")
-        connection.executemany(
+        connection.execute(
             "INSERT INTO statistics_snapshot(payload) VALUES (?)",
-            [(json.dumps(record, ensure_ascii=False, default=serialize),) for record in records],
+            (json.dumps({"kind": "efficiency_dashboard", "dashboard": dashboard}, ensure_ascii=False),),
         )
         connection.execute(
             "INSERT OR REPLACE INTO statistics_meta(key, value) VALUES ('synced_at', ?)",
             (synced_at,),
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO statistics_meta(key, value) VALUES ('kind', ?)",
+            ("efficiency_dashboard",),
         )
     return synced_at
 
@@ -818,56 +1072,66 @@ def _load_statistics_cache() -> StatisticsDataset | None:
             ).fetchone()
     except sqlite3.Error:
         return None
-    records: list[dict[str, object]] = []
-    for (payload,) in rows:
-        record = json.loads(payload)
-        for key in ("uploaded_on", "moderation_on", "published_on"):
-            if record.get(key):
-                try:
-                    record[key] = date.fromisoformat(record[key])
-                except ValueError:
-                    record[key] = None
-        records.append(record)
-    return StatisticsDataset(records, "cache", synced[0] if synced else "неизвестно")
+    if not rows:
+        return None
+    try:
+        payload = json.loads(rows[0][0])
+    except json.JSONDecodeError:
+        return None
+    if isinstance(payload, dict) and payload.get("kind") == "efficiency_dashboard":
+        dashboard = payload.get("dashboard") or {}
+        if isinstance(dashboard, dict) and (dashboard.get("cards") or dashboard.get("blocks")):
+            return StatisticsDataset(dashboard, "cache", synced[0] if synced else "неизвестно")
+    return None
 
 
-def _fetch_upload_statistics_from_site() -> list[dict[str, object]]:
-    """Load current CRM and warehouse records in one authenticated session."""
+def _fetch_efficiency_statistics_from_site(
+    *,
+    date_from: date | str | None = None,
+    date_until: date | str | None = None,
+    granularity: str = "day",
+) -> dict[str, object]:
+    """Load CRM efficiency dashboard only (no upload/warehouse tables)."""
+    from services.efficiency import fetch_efficiency_dashboard, period_for_preset
+
     config = load_config()
     session = make_session()
     login_to_admin(session, config)
-    response = session.get(config.consoles_url, timeout=25)
-    response.raise_for_status()
-    if "/login" in response.url:
-        raise RuntimeError("Вход не выполнен: сайт снова открыл страницу логина")
-    full_table_html = expand_table_records(session, response.text, response.url, per_page="500")
-    records = parse_upload_statistics_records(full_table_html)
-    warehouse_url = f"{urlparse(config.consoles_url).scheme}://{urlparse(config.consoles_url).netloc}/admin/warehouse-consoles"
-    warehouse_response = session.get(warehouse_url, timeout=25)
-    warehouse_response.raise_for_status()
-    warehouse_html = expand_table_records(session, warehouse_response.text, warehouse_response.url, per_page="500")
-    return [*records, *parse_warehouse_publications(warehouse_html)]
+    if date_from is None or date_until is None:
+        start, end = period_for_preset("month")
+        date_from = date_from or start
+        date_until = date_until or end
+    dashboard = fetch_efficiency_dashboard(
+        session,
+        consoles_url=config.consoles_url,
+        date_from=date_from,
+        date_until=date_until,
+        granularity=granularity or "day",
+    )
+    return dashboard.to_dict()
 
 
-def load_upload_statistics_from_site() -> StatisticsDataset:
-    """Use a fresh CRM snapshot, falling back to the last successful local snapshot."""
+def load_upload_statistics_from_site(
+    *,
+    date_from: date | str | None = None,
+    date_until: date | str | None = None,
+    granularity: str = "day",
+) -> StatisticsDataset:
+    """Fetch efficiency dashboard from CRM, falling back to last local snapshot."""
     try:
-        records = _fetch_upload_statistics_from_site()
-        return StatisticsDataset(records, "live", _save_statistics_cache(records))
+        dashboard = _fetch_efficiency_statistics_from_site(
+            date_from=date_from,
+            date_until=date_until,
+            granularity=granularity,
+        )
+        return StatisticsDataset(dashboard, "live", _save_statistics_cache(dashboard))
     except Exception as live_error:
         cached = _load_statistics_cache()
-        if cached is not None and cached.records:
+        if cached is not None and cached.dashboard:
             return cached
         raise RuntimeError(
-            f"Не удалось загрузить статистику из CRM и локальный кэш ещё не создан: {live_error}"
+            f"Не удалось загрузить дашборд эффективности из CRM и локальный кэш ещё не создан: {live_error}"
         ) from live_error
-
-
-def normalize_uuid(value: str) -> str:
-    match = UUID_RE.search(value or "")
-    if not match:
-        return ""
-    return match.group(0).lower().replace("-", "")
 
 
 GAME_STORE_CATEGORIES = {
@@ -930,6 +1194,9 @@ def parse_manual_targets(raw_text: str) -> list[CheckTarget]:
                 profile = f"Строка {line_number}"
 
         console_id = uuid[:8] if uuid else f"manual-{line_number}"
+        browser_type = detect_browser_type(profile=profile)
+        if browser_type == BROWSER_DOLPHIN and uuid and not is_valid_profile_id(uuid, BROWSER_OCTO):
+            uuid = normalize_profile_id(uuid, BROWSER_DOLPHIN)
         targets.append(
             CheckTarget(
                 url=url,
@@ -938,6 +1205,7 @@ def parse_manual_targets(raw_text: str) -> list[CheckTarget]:
                 upload_status="Ручной ввод",
                 uuid=uuid or "—",
                 uploaded_at=now_timestamp(),
+                browser_type=browser_type,
             )
         )
 
@@ -954,9 +1222,7 @@ def load_manual_targets(raw_text: str, config: Config | None = None) -> list[Che
 
     uuid_cache: dict[str, str] = {}
     for target in targets:
-        target.uuid = resolve_target_uuid(target, config)
-        if target.uuid == "—":
-            target.uuid = fetch_octo_uuid_by_profile(target.profile, config, uuid_cache)
+        resolve_target_profile_id(target, config, uuid_cache)
     return targets
 
 
@@ -1075,8 +1341,8 @@ class AppChecker(tk.Tk):
         super().__init__()
 
         self.title("Google Play Console Checker")
-        self.geometry("1360x860")
-        self.minsize(1120, 720)
+        self.geometry("1536x960")
+        self.minsize(1280, 800)
 
         self._targets: list[CheckTarget] = []
         self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -1084,8 +1350,11 @@ class AppChecker(tk.Tk):
         self._automation_running = False
         self._automation_stop_requested = False
         self._automation_process: subprocess.Popen | None = None
+        self._automation_force_stop_after: str | None = None
         self._automation_start_button: ttk.Button | None = None
         self._automation_stop_buttons: list[ttk.Button] = []
+        self._automation_queue: list[dict[str, str]] = []
+        self._automation_queue_label: tk.Label | None = None
         self._summary_total = 0
         self._summary_with_apps = 0
         self._summary_without_apps = 0
@@ -1101,9 +1370,28 @@ class AppChecker(tk.Tk):
         self._automation_log_console = None
         self._stat_cards_job: str | None = None
         self._poll_job: str | None = None
+        self._sync_job: str | None = None
+        self._sync_in_flight = False
+        self._sync_generation = 0
+        self._last_crm_sync_at = ""
+        self._current_nav = ""
+        self._statistics_panel = None
+        self._statistics_empty = None
+        self._statistics_dataset = None
+        self._automation_page_host = None
+        self._automation_initialized = False
+        self._logs_tree = None
+        self._log_viewer_text = None
+        self._settings_cards = []
+        self._settings_rendered = False
+        self._settings_controller = None
+        self._logs_loaded_at = 0.0
+        self._last_import_summary = {"rows": 0, "new": 0, "updates": 0, "duplicates": 0, "errors": 0}
 
         self._configure_style()
         self._build_ui()
+        self._wire_crm_sync_controls()
+        self._schedule_crm_sync(initial=True)
 
     def _configure_style(self) -> None:
         StyleManager.apply(self)
@@ -1171,131 +1459,1340 @@ class AppChecker(tk.Tk):
                 delimiter = ";" if sample.count(";") >= sample.count(",") else ","
                 reader = csv.DictReader(file, delimiter=delimiter)
                 imported: list[CheckTarget] = []
+                errors = 0
                 for row in reader:
                     profile = (row.get("Профиль") or row.get("profile") or "").strip()
                     if not profile:
+                        errors += 1
+                        if getattr(self, "_import_skip_var", None) and self._import_skip_var.get():
+                            continue
                         continue
+                    browser_raw = (
+                        row.get("Браузер")
+                        or row.get("browser")
+                        or row.get("browser_type")
+                        or row.get("Открыть в")
+                        or ""
+                    ).strip()
+                    browser_type = detect_browser_type(profile=profile, explicit=browser_raw)
                     imported.append(
                         CheckTarget(
                             url=(row.get("url") or row.get("URL") or row.get("Ссылка") or "").strip(),
                             profile=profile,
                             console_id=(row.get("ID") or row.get("id") or row.get("console_id") or profile).strip(),
                             upload_status=(row.get("Статус") or row.get("upload_status") or "Импорт CSV").strip(),
-                            uuid=(row.get("UUID") or row.get("uuid") or "—").strip() or "—",
+                            uuid=(row.get("UUID") or row.get("uuid") or row.get("Dolphin ID") or row.get("dolphin_id") or "—").strip() or "—",
                             uploaded_at=normalize_timestamp(row.get("uploaded_at") or row.get("Залито") or row.get("upload_date") or row.get("date") or row.get("даты") or ""),
+                            moderation_sent_at=normalize_timestamp(row.get("В модерку") or row.get("moderation_sent_at") or ""),
                             last_checked_at=normalize_timestamp(row.get("last_checked_at") or row.get("Последняя проверка") or ""),
+                            browser_type=browser_type,
                         )
                     )
             if not imported:
                 messagebox.showwarning("Импорт CSV", "В файле не найдено строк с профилем.")
                 return
+            existing_uuids = {normalize_uuid(t.uuid) for t in self._targets if normalize_uuid(t.uuid)}
+            duplicates = sum(1 for item in imported if normalize_uuid(item.uuid) and normalize_uuid(item.uuid) in existing_uuids)
+            new_count = len(imported) - duplicates
             self._targets = imported
+            self._last_import_summary = {
+                "rows": len(imported),
+                "new": new_count,
+                "updates": duplicates,
+                "duplicates": duplicates,
+                "errors": errors,
+            }
             self._fill_consoles(imported)
             self.result_panel.set_data([])
             self._last_results = []
+            append_import_event(
+                source=os.path.basename(filepath),
+                rows=len(imported),
+                new=new_count,
+                updates=duplicates,
+                duplicates=duplicates,
+                errors=errors,
+                note="Полная замена списка консолей",
+            )
             ToastNotification.show(self, f"Импортировано консолей: {len(imported)}", kind="success")
         except Exception as error:
             messagebox.showerror("Импорт CSV", str(error))
 
+    def _show_import_history(self) -> None:
+        text = format_history_text()
+        dialog = tk.Toplevel(self)
+        dialog.title("История импорта")
+        dialog.geometry("720x420")
+        dialog.transient(self)
+        body = StyleManager.text_widget(dialog, wrap=tk.WORD, font=StyleManager.FONT_MONO)
+        body.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+        body.insert("1.0", text)
+        body.configure(state="disabled")
+        SoftButton(dialog, text="Закрыть", style="Secondary.TButton", command=dialog.destroy).pack(pady=(0, 12))
+
+
     def _build_ui(self) -> None:
-        root = ttk.Frame(self, style="Root.TFrame", padding=18)
-        root.pack(fill=tk.BOTH, expand=True)
-        root.rowconfigure(3, weight=1)
-        root.columnconfigure(0, weight=1)
+        from ui.dashboard import DashboardAnalytics
+        from ui.icons import IconStore
+        from ui.shell import Sidebar, StatusBar, TopBar
+        from ui.theme import SoftButton, StyleManager
 
-        topbar = ttk.Frame(root, style="Root.TFrame")
-        topbar.grid(row=0, column=0, sticky="ew", pady=(0, 14))
-        topbar.columnconfigure(0, weight=1)
+        self._icons = IconStore()
+        self.geometry("1536x960")
+        self.minsize(1200, 720)
+        self.title("Google Play Automation Suite")
 
-        title_block = ttk.Frame(topbar, style="Root.TFrame")
-        title_block.grid(row=0, column=0, sticky="w")
-        ttk.Label(title_block, text="Google Play Console Checker", style="Title.TLabel").pack(anchor=tk.W)
-        ttk.Label(
-            title_block,
-            text="Dashboard для мониторинга консолей, проверки публикаций и автоматизации Play Console.",
-            style="Muted.TLabel",
-        ).pack(anchor=tk.W, pady=(4, 0))
+        shell = ttk.Frame(self, style="Root.TFrame")
+        shell.pack(fill=tk.BOTH, expand=True)
+        shell.rowconfigure(0, weight=1)
+        shell.columnconfigure(1, weight=1)
 
-        toolbar = ttk.Frame(topbar, style="Root.TFrame")
-        toolbar.grid(row=0, column=1, sticky="e")
+        self._sidebar = Sidebar(shell, self._icons, self._handle_nav)
+        self._sidebar.grid(row=0, column=0, sticky="nsw")
 
-        button_defs = [
-            ("load_button", "Загрузить с сайта", "Primary.TButton", self.start_load),
-            ("statistics_button", "Статистика", "Secondary.TButton", self.start_load_statistics),
-            ("manual_load_button", "Загрузить вручную", "Secondary.TButton", self.open_manual_load_dialog),
-            ("import_button", "Импорт CSV", "Secondary.TButton", self.import_from_csv),
-            ("check_button", "Проверить", "Primary.TButton", self.start_check),
-            ("open_octo_button", "Открыть в Octo", "Secondary.TButton", self.start_open_octo),
-            ("automation_button", "Автоматизация", "Secondary.TButton", self.open_automation_window),
-            ("export_button", "Экспорт CSV", "Secondary.TButton", self.export_to_csv),
-            ("clear_button", "Очистить", "Danger.TButton", self.clear_all),
-        ]
-        for idx, (attr, text, style, command) in enumerate(button_defs):
-            btn = ttk.Button(toolbar, text=text, style=style, command=command)
-            btn.grid(row=idx // 4, column=idx % 4, padx=(8 if idx % 4 else 0, 0), pady=(0 if idx < 4 else 6, 0))
-            setattr(self, attr, btn)
+        content = ttk.Frame(shell, style="Root.TFrame", padding=(StyleManager.PAGE_MARGIN, 8, StyleManager.PAGE_MARGIN, 0))
+        content.grid(row=0, column=1, sticky="nsew")
+        content.rowconfigure(1, weight=1)
+        content.columnconfigure(0, weight=1)
+
+        self._topbar = TopBar(content, self._icons, self)
+        self._topbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+
+        self._pages = {}
+        self.page_host = ttk.Frame(content, style="Root.TFrame")
+        self.page_host.grid(row=1, column=0, sticky="nsew")
+        self.page_host.rowconfigure(0, weight=1)
+        self.page_host.columnconfigure(0, weight=1)
+
+        # ── Dashboard ───────────────────────────────────────────────
+        dashboard = ttk.Frame(self.page_host, style="Root.TFrame")
+        dashboard.grid(row=0, column=0, sticky="nsew")
+        dashboard.rowconfigure(1, weight=2)
+        dashboard.rowconfigure(2, weight=2)
+        dashboard.columnconfigure(0, weight=1)
+        self._pages["dashboard"] = dashboard
 
         self.stat_cards = StatCardsBar(
-            root,
+            dashboard,
             [
                 ("total", "Всего консолей"),
-                ("moderation", "На модерации"),
+                ("moderation", "В модерации"),
                 ("published", "Опубликовано"),
                 ("errors", "Ошибки / проблемы"),
                 ("unchecked", "Не проверено"),
             ],
+            icons=self._icons,
         )
-        self.stat_cards.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        self.stat_cards.grid(row=0, column=0, sticky="ew", pady=(0, 12))
 
-        panes = ttk.PanedWindow(root, orient=tk.HORIZONTAL)
-        panes.grid(row=3, column=0, sticky="nsew", pady=(0, 12))
+        self.dashboard_analytics = DashboardAnalytics(dashboard)
+        self.dashboard_analytics.grid(row=1, column=0, sticky="nsew")
 
-        left_card = ttk.Frame(panes, style="Card.TFrame", padding=16)
-        right_card = ttk.Frame(panes, style="Card.TFrame", padding=16)
-        panes.add(left_card, weight=5)
-        panes.add(right_card, weight=6)
+        dash_bottom = ttk.Frame(dashboard, style="Root.TFrame")
+        dash_bottom.grid(row=2, column=0, sticky="nsew", pady=(12, 0))
+        dash_bottom.columnconfigure(0, weight=2)
+        dash_bottom.columnconfigure(1, weight=2)
+        dash_bottom.columnconfigure(2, weight=1)
+        dash_bottom.rowconfigure(0, weight=1)
 
-        ttk.Label(left_card, text="Консоли", style="CardTitle.TLabel").pack(anchor=tk.W)
-        self.console_count_label = ttk.Label(left_card, text="Пока нет данных", style="CardMuted.TLabel")
-        self.console_count_label.pack(anchor=tk.W, pady=(4, 10))
+        attn = StyleManager.card_frame(dash_bottom, padx=12, pady=12)
+        attn.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        tk.Label(attn, text="Требуют внимания", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).pack(anchor="w")
+        self._dash_attention = tk.Frame(attn, bg=StyleManager.BG_CARD)
+        self._dash_attention.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
 
-        self.console_panel = DashboardList(
-            left_card,
+        recent = StyleManager.card_frame(dash_bottom, padx=12, pady=12)
+        recent.grid(row=0, column=1, sticky="nsew", padx=(0, 8))
+        tk.Label(recent, text="Последние проверки", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).pack(anchor="w")
+        self._dash_recent = tk.Frame(recent, bg=StyleManager.BG_CARD)
+        self._dash_recent.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+
+        quick = StyleManager.card_frame(dash_bottom, padx=12, pady=12)
+        quick.grid(row=0, column=2, sticky="nsew")
+        tk.Label(quick, text="Быстрые действия", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).pack(anchor="w")
+        for title, cmd, style in (
+            ("Загрузить с сайта", self.start_load, "Primary.TButton"),
+            ("Проверить все", self.start_check, "Secondary.TButton"),
+            ("Импорт CSV", self.import_from_csv, "Secondary.TButton"),
+            ("Автоматизация", self.open_automation_window, "Ghost.TButton"),
+            ("Открыть статистику", self.start_load_statistics, "Ghost.TButton"),
+        ):
+            SoftButton(quick, text=title, style=style, command=cmd).pack(fill=tk.X, pady=3)
+
+        # ── Consoles page (dense desktop layout) ─────────────────────
+        consoles = ttk.Frame(self.page_host, style="Root.TFrame")
+        consoles.grid(row=0, column=0, sticky="nsew")
+        consoles.rowconfigure(1, weight=1)
+        consoles.columnconfigure(0, weight=1)
+        self._pages["consoles"] = consoles
+
+        gap = StyleManager.CONTROL_SPACING
+        section = StyleManager.SECTION_SPACING
+
+        # Shrink-wrap toolbar — must NOT stretch into a tall empty card
+        bulk = StyleManager.card_frame(
+            consoles, padx=10, pady=6, radius=StyleManager.RADIUS_MEDIUM, shrink=True
+        )
+        bulk.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self._consoles_selected_label = tk.Label(
+            bulk,
+            text="Выбрано: 0 · Консолей: 0",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT_SECONDARY,
+            font=StyleManager.FONT_SMALL,
+        )
+        self._consoles_selected_label.pack(side=tk.LEFT)
+        self.console_count_label = self._consoles_selected_label
+        SoftButton(bulk, text="Проверить", style="Secondary.TButton", command=self.start_check).pack(
+            side=tk.LEFT, padx=(10, 0)
+        )
+        SoftButton(bulk, text="Автоматизировать", style="Secondary.TButton", command=self.open_automation_window).pack(
+            side=tk.LEFT, padx=(gap, 0)
+        )
+        SoftButton(bulk, text="Открыть профиль", style="Ghost.TButton", command=self.start_open_octo).pack(
+            side=tk.LEFT, padx=(gap, 0)
+        )
+        SoftButton(bulk, text="Удалить", style="Danger.TButton", command=self.clear_all).pack(side=tk.LEFT, padx=(gap, 0))
+
+        self._consoles_split = ttk.Panedwindow(consoles, orient=tk.VERTICAL)
+        self._consoles_split.grid(row=1, column=0, sticky="nsew")
+
+        top_pane = ttk.Frame(self._consoles_split, style="Root.TFrame")
+        top_pane.columnconfigure(0, weight=1)
+        top_pane.columnconfigure(1, weight=0, minsize=250)
+        top_pane.rowconfigure(0, weight=1)
+        self._consoles_split.add(top_pane, weight=65)
+
+        table_card = StyleManager.card_frame(top_pane, padx=10, pady=8, radius=StyleManager.RADIUS_MEDIUM)
+        table_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        table_card.rowconfigure(0, weight=1)
+        table_card.columnconfigure(0, weight=1)
+        self.consoles_page_panel = DashboardList(
+            table_card,
             mode="console",
             show_checkboxes=True,
-            empty_text="Консоли не загружены. Загрузите с сайта, вручную или импортируйте CSV.",
+            empty_title="Список пуст",
+            empty_description="Загрузите CRM или CSV — список появится здесь.",
+            empty_icon="consoles",
+            empty_primary_text="Загрузить с сайта",
+            empty_primary_command=self.start_load,
+            empty_secondary_text="Вручную",
+            empty_secondary_command=self.open_manual_load_dialog,
             on_double_click=lambda row: open_external_url(row.get("url", "")) if row.get("url") else None,
+            on_select=self._on_console_row_selected,
+            on_check_change=self._refresh_consoles_bulk_label,
+            show_status_filters=True,
+            icons=self._icons,
         )
-        self.console_panel.pack(fill=tk.BOTH, expand=True)
+        self.consoles_page_panel.grid(row=0, column=0, sticky="nsew")
+        self.console_panel = self.consoles_page_panel
 
-        ttk.Label(right_card, text="Результаты проверки", style="CardTitle.TLabel").pack(anchor=tk.W)
-        self.result_count_label = ttk.Label(right_card, text="Здесь появятся итоги проверки приложений", style="CardMuted.TLabel")
-        self.result_count_label.pack(anchor=tk.W, pady=(4, 10))
+        self._console_detail = StyleManager.card_frame(
+            top_pane, padx=10, pady=10, elevated=True, radius=StyleManager.RADIUS_MEDIUM
+        )
+        self._console_detail.grid(row=0, column=1, sticky="nsew")
+        self._console_detail.configure(width=270)
+        self._console_detail.grid_propagate(False)
+
+        from ui.components import StatusBadge
+
+        self._detail_empty = tk.Frame(self._console_detail, bg=StyleManager.BG_CARD)
+        self._detail_empty.pack(fill=tk.BOTH, expand=True)
+        empty_inner = tk.Frame(self._detail_empty, bg=StyleManager.BG_CARD)
+        empty_inner.place(relx=0.5, rely=0.35, anchor=tk.CENTER)
+        tk.Label(
+            empty_inner,
+            text="Выберите консоль",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT,
+            font=StyleManager.FONT_CARD_TITLE,
+        ).pack()
+        tk.Label(
+            empty_inner,
+            text="Клик по строке слева —\nпрофиль, GEO и действия.",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT_MUTED,
+            font=StyleManager.FONT_TINY,
+            justify=tk.CENTER,
+        ).pack(pady=(6, 0))
+
+        self._detail_content = tk.Frame(self._console_detail, bg=StyleManager.BG_CARD)
+        self._detail_title = tk.Label(
+            self._detail_content,
+            text="",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT,
+            font=(StyleManager.FONT_FAMILY, 12, "bold"),
+            anchor="w",
+            wraplength=230,
+        )
+        self._detail_title.pack(fill=tk.X)
+        self._detail_badge = StatusBadge(self._detail_content, text="", kind="muted", bg=StyleManager.BG_CARD)
+        self._detail_badge.pack(anchor="w", pady=(4, 6))
+        self._detail_status = tk.Label(
+            self._detail_content, text="", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_TINY
+        )
+        self._detail_fields = tk.Frame(self._detail_content, bg=StyleManager.BG_CARD)
+        self._detail_fields.pack(fill=tk.X)
+        self._detail_field_vars: dict[str, tk.Label] = {}
+        for key, label in (
+            ("browser", "Браузер"),
+            ("uuid", "Profile ID"),
+            ("region", "GEO"),
+            ("octo", "Запуск"),
+            ("checked", "Проверено"),
+            ("url", "URL"),
+        ):
+            row = tk.Frame(self._detail_fields, bg=StyleManager.BG_CARD)
+            row.pack(fill=tk.X, pady=1)
+            tk.Label(
+                row,
+                text=label,
+                bg=StyleManager.BG_CARD,
+                fg=StyleManager.TEXT_MUTED,
+                font=StyleManager.FONT_TINY,
+                width=10,
+                anchor="w",
+            ).pack(side=tk.LEFT)
+            value = tk.Label(
+                row,
+                text="—",
+                bg=StyleManager.BG_CARD,
+                fg=StyleManager.TEXT_SECONDARY,
+                font=StyleManager.FONT_SMALL,
+                anchor="w",
+                wraplength=140,
+                justify=tk.LEFT,
+            )
+            value.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            self._detail_field_vars[key] = value
+            if key == "uuid":
+                SoftButton(row, text="⧉", style="Ghost.TButton", command=self._copy_detail_uuid, width=3).pack(
+                    side=tk.RIGHT
+                )
+
+        self._detail_tags = tk.Frame(self._detail_content, bg=StyleManager.BG_CARD)
+        self._detail_tags.pack(fill=tk.X, pady=(6, 0))
+        self._detail_activity = tk.Label(
+            self._detail_content,
+            text="",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT_MUTED,
+            font=StyleManager.FONT_TINY,
+            justify=tk.LEFT,
+            anchor="nw",
+            wraplength=230,
+        )
+        self._detail_activity.pack(fill=tk.X, pady=(4, 0))
+        self._detail_body = tk.Label(self._detail_content, text="", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED)
+
+        actions = tk.Frame(self._detail_content, bg=StyleManager.BG_CARD)
+        actions.pack(fill=tk.X, pady=(8, 0), side=tk.BOTTOM)
+        SoftButton(actions, text="Открыть профиль", style="Accent.TButton", command=self.start_open_octo).pack(
+            fill=tk.X, pady=(0, 4)
+        )
+        SoftButton(actions, text="Проверить", style="Secondary.TButton", command=self.start_check).pack(fill=tk.X)
+
+        bottom_pane = ttk.Frame(self._consoles_split, style="Root.TFrame")
+        bottom_pane.rowconfigure(0, weight=1)
+        bottom_pane.columnconfigure(0, weight=1)
+        self._consoles_split.add(bottom_pane, weight=35)
+
+        results_card = StyleManager.card_frame(bottom_pane, padx=10, pady=8, radius=StyleManager.RADIUS_MEDIUM)
+        results_card.grid(row=0, column=0, sticky="nsew")
+        results_card.rowconfigure(1, weight=1)
+        results_card.columnconfigure(0, weight=1)
+
+        results_header = tk.Frame(results_card, bg=StyleManager.BG_CARD)
+        results_header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        tk.Label(
+            results_header,
+            text="Результаты проверки",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT,
+            font=StyleManager.FONT_CARD_TITLE,
+        ).pack(side=tk.LEFT)
+        self.result_count_label = tk.Label(
+            results_header,
+            text="· нет данных",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT_MUTED,
+            font=StyleManager.FONT_TINY,
+        )
+        self.result_count_label.pack(side=tk.LEFT, padx=(8, 0))
+        SoftButton(
+            results_header, text="Открыть профиль", style="Secondary.TButton", command=self.start_open_from_results
+        ).pack(side=tk.RIGHT)
 
         self.result_panel = DashboardList(
-            right_card,
+            results_card,
             mode="result",
-            empty_text="Пока нет результатов проверки",
-            on_double_click=self.show_details_modal,
+            show_checkboxes=True,
+            empty_title="Нет результатов",
+            empty_description="Запустите проверку — итоги появятся здесь.",
+            empty_icon="check",
+            empty_primary_text="",
+            empty_primary_command=None,
+            on_double_click=self._copy_result_profile,
+            icons=self._icons,
         )
-        self.result_panel.pack(fill=tk.BOTH, expand=True)
+        self.result_panel.grid(row=1, column=0, sticky="nsew")
 
-        bottom_bar = ttk.Frame(root, style="Card.TFrame", padding=(16, 12))
-        bottom_bar.grid(row=4, column=0, sticky="ew")
-        bottom_bar.columnconfigure(1, weight=1)
+        def _init_consoles_sash() -> None:
+            try:
+                self._consoles_split.paneconfigure(top_pane, minsize=200)
+                self._consoles_split.paneconfigure(bottom_pane, minsize=120)
+                total = max(self._consoles_split.winfo_height(), 360)
+                self._consoles_split.sashpos(0, int(total * 0.66))
+            except Exception:
+                pass
 
-        self.status_label = ttk.Label(bottom_bar, text="Готово", style="StatValue.TLabel")
-        self.status_label.grid(row=0, column=0, sticky="w")
+        self.after(80, _init_consoles_sash)
 
-        self.progress_var = tk.DoubleVar()
-        self.progress_bar = ttk.Progressbar(bottom_bar, variable=self.progress_var, maximum=100, mode="determinate", style="Horizontal.TProgressbar")
-        self.progress_bar.grid(row=0, column=1, sticky="ew", padx=18)
+        # ── Statistics ──────────────────────────────────────────────
+        statistics_page = ttk.Frame(self.page_host, style="Root.TFrame")
+        statistics_page.grid(row=0, column=0, sticky="nsew")
+        statistics_page.rowconfigure(0, weight=1)
+        statistics_page.columnconfigure(0, weight=1)
+        self._pages["statistics"] = statistics_page
+        self._statistics_empty = StyleManager.card_frame(statistics_page, padx=28, pady=28)
+        self._statistics_empty.grid(row=0, column=0, sticky="new")
+        tk.Label(self._statistics_empty, text="Статистика ещё не загружена", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).pack(anchor="w")
+        tk.Label(
+            self._statistics_empty,
+            text="Данные берутся только с CRM «Дашборд эффективности» (Сегодня / Неделя / Месяц / 3 месяца / Год и свой период).",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT_SECONDARY,
+            wraplength=680,
+            justify=tk.LEFT,
+        ).pack(anchor="w", pady=(6, 14))
+        SoftButton(self._statistics_empty, text="Загрузить статистику", style="Primary.TButton", command=self.start_load_statistics).pack(anchor="w")
+        SoftButton(
+            self._statistics_empty,
+            text="Сформировать отчёт",
+            style="Accent.TButton",
+            command=self.open_stats_report_dialog,
+        ).pack(anchor="w", pady=(8, 0))
 
-        self.quick_stat_label = ttk.Label(bottom_bar, text="Загрузите консоли для начала работы", style="CardMuted.TLabel")
-        self.quick_stat_label.grid(row=0, column=2, sticky="e")
+        # ── Automation ──────────────────────────────────────────────
+        automation_page = ttk.Frame(self.page_host, style="Root.TFrame")
+        automation_page.grid(row=0, column=0, sticky="nsew")
+        automation_page.rowconfigure(0, weight=1)
+        automation_page.columnconfigure(0, weight=1)
+        self._pages["automation"] = automation_page
+        self._automation_page_host = automation_page
+        automation_placeholder = StyleManager.card_frame(automation_page, padx=28, pady=28)
+        automation_placeholder.grid(row=0, column=0, sticky="new")
+        tk.Label(automation_placeholder, text="Автоматизация Google Play", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).pack(anchor="w")
+        tk.Label(automation_placeholder, text="Откройте автоматизацию — здесь будет редактор шаблона, выбор профиля и журнал запуска.", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_SECONDARY, wraplength=760, justify=tk.LEFT).pack(anchor="w", pady=(6, 14))
+        SoftButton(automation_placeholder, text="Открыть автоматизацию", style="Accent.TButton", command=self.open_automation_window).pack(anchor="w")
+
+        # ── Report ──────────────────────────────────────────────────
+        report_page = ttk.Frame(self.page_host, style="Root.TFrame")
+        report_page.grid(row=0, column=0, sticky="nsew")
+        report_page.rowconfigure(0, weight=1)
+        report_page.columnconfigure(0, weight=1)
+        self._pages["report"] = report_page
+        from ui.pages.report_page import ReportPage
+
+        self._report_page = ReportPage(report_page, self)
+        self._report_page.grid(row=0, column=0, sticky="nsew")
+
+        # ── Import / Export ─────────────────────────────────────────
+        import_page = ttk.Frame(self.page_host, style="Root.TFrame")
+        import_page.grid(row=0, column=0, sticky="nsew")
+        import_page.columnconfigure(0, weight=1)
+        import_page.rowconfigure(2, weight=1)
+        self._pages["import"] = import_page
+
+        actions_row = ttk.Frame(import_page, style="Root.TFrame")
+        actions_row.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        for col in range(5):
+            actions_row.columnconfigure(col, weight=1)
+        for index, (title, subtitle, icon, cmd) in enumerate(
+            [
+                ("Импорт CSV", "Загрузить список консолей из файла", "upload", self.import_from_csv),
+                ("Экспорт CSV", "Сохранить текущие данные", "download", self.export_to_csv),
+                ("Ручная загрузка", "Вставить UUID и профили", "edit", self.open_manual_load_dialog),
+                ("Скачать шаблон", "CSV-шаблон для импорта", "file", lambda: self._download_csv_template()),
+                ("История импорта", "Последние операции импорта", "clock", self._show_import_history),
+            ]
+        ):
+            card = StyleManager.card_frame(actions_row, padx=14, pady=16)
+            card.grid(row=0, column=index, sticky="ew", padx=(0 if index == 0 else 8, 0))
+            photo = self._icons.get(icon, size=22, color=StyleManager.ACCENT_TEAL)
+            lbl = tk.Label(card, image=photo, bg=StyleManager.BG_CARD, cursor="hand2")
+            lbl.image = photo
+            lbl.pack()
+            tk.Label(card, text=title, bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).pack(pady=(8, 0))
+            tk.Label(card, text=subtitle, bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_TINY, wraplength=140, justify=tk.CENTER).pack(pady=(4, 0))
+            for w in (card, lbl):
+                w.bind("<Button-1>", lambda _e, c=cmd: c())
+                w.bind("<Enter>", lambda _e, fr=card: fr.configure(highlightbackground=StyleManager.BORDER_ACTIVE))
+                w.bind("<Leave>", lambda _e, fr=card: fr.configure(highlightbackground=StyleManager.BORDER))
+
+        mid_import = ttk.Frame(import_page, style="Root.TFrame")
+        mid_import.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        mid_import.columnconfigure(0, weight=1)
+        mid_import.columnconfigure(1, weight=1)
+        mid_import.columnconfigure(2, weight=0)
+
+        drop = StyleManager.card_frame(mid_import, padx=18, pady=18)
+        drop.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        tk.Label(drop, text="Импорт из CSV", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).pack(anchor="w")
+        zone = tk.Frame(drop, bg=StyleManager.BG_INPUT, highlightthickness=1, highlightbackground=StyleManager.BORDER, highlightcolor=StyleManager.ACCENT_TEAL, padx=20, pady=28)
+        zone.pack(fill=tk.BOTH, expand=True, pady=(12, 0))
+        cloud = self._icons.get("cloud", size=28, color=StyleManager.ACCENT_TEAL)
+        cloud_lbl = tk.Label(zone, image=cloud, bg=StyleManager.BG_INPUT, cursor="hand2")
+        cloud_lbl.image = cloud
+        cloud_lbl.pack()
+        tk.Label(zone, text="Нажмите, чтобы выбрать CSV-файл", bg=StyleManager.BG_INPUT, fg=StyleManager.TEXT_SECONDARY, font=StyleManager.FONT_SMALL).pack(pady=(8, 12))
+        SoftButton(zone, text="Выбрать файл", style="Primary.TButton", command=self.import_from_csv).pack()
+        for w in (zone, cloud_lbl):
+            w.bind("<Button-1>", lambda _e: self.import_from_csv())
+
+        manual_card = StyleManager.card_frame(mid_import, padx=14, pady=14)
+        manual_card.grid(row=0, column=1, sticky="nsew", padx=(0, 8))
+        manual_card.rowconfigure(2, weight=1)
+        manual_card.columnconfigure(0, weight=1)
+        tk.Label(manual_card, text="Ручная загрузка", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).grid(row=0, column=0, sticky="w")
+        tabs = tk.Frame(manual_card, bg=StyleManager.BG_CARD)
+        tabs.grid(row=1, column=0, sticky="w", pady=(8, 8))
+        tk.Label(tabs, text="Консоли", bg=StyleManager.BG_CARD, fg=StyleManager.ACCENT_TEAL, font=("Segoe UI Semibold", 10)).pack(side=tk.LEFT, padx=(0, 12))
+        tk.Label(tabs, text="Профили", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED, font=("Segoe UI Semibold", 10)).pack(side=tk.LEFT)
+        self.manual_inline_text = StyleManager.text_widget(manual_card, height=10, wrap=tk.NONE, font=("Consolas", 10))
+        self.manual_inline_text.grid(row=2, column=0, sticky="nsew")
+        self._bind_clipboard_text(self.manual_inline_text)
+        inline_buttons = tk.Frame(manual_card, bg=StyleManager.BG_CARD)
+        inline_buttons.grid(row=3, column=0, sticky="e", pady=(10, 0))
+        SoftButton(inline_buttons, text="Очистить", style="Ghost.TButton", command=lambda: self.manual_inline_text.delete("1.0", tk.END)).pack(side=tk.LEFT)
+        SoftButton(inline_buttons, text="Загрузить из буфера", style="Secondary.TButton", command=self._paste_manual_clipboard).pack(side=tk.LEFT, padx=(8, 0))
+        SoftButton(inline_buttons, text="Загрузить список", style="Primary.TButton", command=self._apply_manual_inline_targets).pack(side=tk.LEFT, padx=(8, 0))
+
+        summary = StyleManager.card_frame(mid_import, padx=14, pady=14)
+        summary.grid(row=0, column=2, sticky="nsew")
+        summary.configure(width=260)
+        summary.grid_propagate(False)
+        tk.Label(summary, text="Итоги импорта", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).pack(anchor="w")
+        self._import_summary_label = tk.Label(
+            summary,
+            text="Строк: —\nНовых: —\nОбновлений: —\nДубликатов: —\nОшибок: —",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT_SECONDARY,
+            font=StyleManager.FONT_SMALL,
+            justify=tk.LEFT,
+            anchor="w",
+        )
+        self._import_summary_label.pack(anchor="w", pady=(12, 12))
+        SoftButton(summary, text="Импортировать данные", style="Primary.TButton", command=self.import_from_csv).pack(fill=tk.X)
+        self._import_skip_var = tk.BooleanVar(value=True)
+        from ui.components import ToggleCheckbox
+
+        ToggleCheckbox(summary, "Пропустить строки с ошибками", self._import_skip_var, bg=StyleManager.BG_CARD).pack(anchor="w", pady=(10, 0))
+
+        preview = StyleManager.card_frame(import_page, padx=12, pady=12)
+        preview.grid(row=2, column=0, sticky="nsew")
+        preview.rowconfigure(1, weight=1)
+        preview.columnconfigure(0, weight=1)
+        tk.Label(preview, text="Предпросмотр данных", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        self._import_preview = ttk.Treeview(preview, columns=("browser", "uuid", "status", "action", "details"), show="headings", height=8)
+        for key, title, width in (("browser", "Браузер", 90), ("uuid", "Profile ID", 200), ("status", "Статус", 140), ("action", "Действие", 120), ("details", "Причина / Детали", 240)):
+            self._import_preview.heading(key, text=title)
+            self._import_preview.column(key, width=width, anchor="w")
+        self._import_preview.grid(row=1, column=0, sticky="nsew")
+
+        # ── Logs ────────────────────────────────────────────────────
+        logs_page = ttk.Frame(self.page_host, style="Root.TFrame")
+        logs_page.grid(row=0, column=0, sticky="nsew")
+        logs_page.rowconfigure(1, weight=1)
+        logs_page.columnconfigure(0, weight=1)
+        self._pages["logs"] = logs_page
+
+        log_filters = StyleManager.card_frame(logs_page, padx=12, pady=8)
+        log_filters.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        self._log_level_var = tk.StringVar(value="Все уровни")
+        ttk.Combobox(log_filters, textvariable=self._log_level_var, values=["Все уровни", "INFO", "SUCCESS", "WARN", "ERROR"], state="readonly", width=14).pack(side=tk.LEFT)
+        self._log_search_var = tk.StringVar()
+        search_entry = StyleManager.entry_widget(log_filters, textvariable=self._log_search_var, width=40)
+        search_entry.pack(side=tk.LEFT, padx=(10, 0), ipady=4)
+        self._log_level_var.trace_add("write", lambda *_: self._apply_log_filters())
+        self._log_search_var.trace_add("write", lambda *_: self._apply_log_filters())
+        search_entry.bind("<Return>", lambda _e: self._apply_log_filters())
+        SoftButton(log_filters, text="Обновить", style="Secondary.TButton", command=self._refresh_logs_page).pack(side=tk.RIGHT)
+        SoftButton(log_filters, text="Копировать", style="Ghost.TButton", command=self._copy_log_viewer).pack(side=tk.RIGHT, padx=(0, 8))
+        SoftButton(log_filters, text="Очистить", style="Danger.TButton", command=lambda: self._clear_log_viewer()).pack(side=tk.RIGHT, padx=(0, 8))
+
+        logs_split = ttk.PanedWindow(logs_page, orient=tk.HORIZONTAL)
+        logs_split.grid(row=1, column=0, sticky="nsew")
+        logs_left = StyleManager.card_frame(logs_split, padx=12, pady=12)
+        logs_right = StyleManager.card_frame(logs_split, padx=12, pady=12)
+        logs_split.add(StyleManager.card_shell(logs_left), weight=2)
+        logs_split.add(StyleManager.card_shell(logs_right), weight=5)
+        logs_left.rowconfigure(1, weight=1)
+        logs_left.columnconfigure(0, weight=1)
+        tk.Label(logs_left, text="Сессии логов", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        self._logs_tree = ttk.Treeview(logs_left, columns=("modified", "size"), show="tree headings")
+        self._logs_tree.heading("#0", text="Запуск")
+        self._logs_tree.heading("modified", text="Время")
+        self._logs_tree.heading("size", text="Строк / размер")
+        self._logs_tree.column("#0", width=200, anchor="w")
+        self._logs_tree.column("modified", width=130, anchor="w")
+        self._logs_tree.column("size", width=100, anchor="e")
+        ybar = ttk.Scrollbar(logs_left, orient=tk.VERTICAL, style="Dark.Vertical.TScrollbar", command=self._logs_tree.yview)
+        self._logs_tree.configure(yscrollcommand=ybar.set)
+        self._logs_tree.grid(row=1, column=0, sticky="nsew")
+        ybar.grid(row=1, column=1, sticky="ns")
+        self._logs_tree.bind("<<TreeviewSelect>>", lambda _e: self._show_selected_log_file())
+        logs_right.rowconfigure(3, weight=1)
+        logs_right.columnconfigure(0, weight=1)
+
+        self._log_summary = StyleManager.card_frame(logs_right, padx=12, pady=12, elevated=True)
+        self._log_summary.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        self._log_run_title = tk.Label(self._log_summary, text="Выберите сессию", bg=StyleManager.BG_CARD_ELEVATED, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE, anchor="w")
+        self._log_run_title.pack(fill=tk.X)
+        self._log_run_meta = tk.Label(self._log_summary, text="Журналы запусков появятся после автоматизации или проверки.", bg=StyleManager.BG_CARD_ELEVATED, fg=StyleManager.TEXT_SECONDARY, font=StyleManager.FONT_SMALL, anchor="w", justify=tk.LEFT, wraplength=520)
+        self._log_run_meta.pack(fill=tk.X, pady=(6, 0))
+        self._log_summary_stats = tk.Frame(self._log_summary, bg=StyleManager.BG_CARD_ELEVATED)
+        self._log_summary_stats.pack(fill=tk.X, pady=(10, 0))
+        self._log_stat_labels: dict[str, tk.Label] = {}
+        for key, title in (("lines", "Строк"), ("errors", "Errors"), ("warnings", "Warnings"), ("size", "Размер")):
+            cell = tk.Frame(self._log_summary_stats, bg=StyleManager.BG_SURFACE, padx=10, pady=8)
+            cell.pack(side=tk.LEFT, padx=(0, 8))
+            tk.Label(cell, text=title, bg=StyleManager.BG_SURFACE, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_TINY).pack(anchor="w")
+            value = tk.Label(cell, text="—", bg=StyleManager.BG_SURFACE, fg=StyleManager.TEXT, font=("Segoe UI", 12, "bold"))
+            value.pack(anchor="w")
+            self._log_stat_labels[key] = value
+
+        tk.Label(logs_right, text="Просмотр журнала", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_TINY, anchor="w").grid(row=1, column=0, sticky="w")
+        self._log_viewer_text = StyleManager.text_widget(logs_right, wrap=tk.NONE, font=StyleManager.FONT_MONO)
+        self._log_viewer_text.grid(row=3, column=0, sticky="nsew", pady=(6, 0))
+        self._log_viewer_text.configure(state="disabled")
+        for tag, color in (("INFO", "#6B8FA3"), ("SUCCESS", StyleManager.ACCENT_EMERALD), ("WARN", StyleManager.ACCENT_AMBER), ("ERROR", StyleManager.ACCENT_RED)):
+            self._log_viewer_text.tag_configure(tag, foreground=color)
+
+        # ── Settings ────────────────────────────────────────────────
+        settings_page = ttk.Frame(self.page_host, style="Root.TFrame")
+        settings_page.grid(row=0, column=0, sticky="nsew")
+        settings_page.rowconfigure(1, weight=1)
+        settings_page.columnconfigure(0, weight=1)
+        self._pages["settings"] = settings_page
+        from ui.components import SegmentedTabBar
+
+        self._settings_tab_var = tk.StringVar(value="CRM")
+        settings_tabs = SegmentedTabBar(settings_page, on_change=self._switch_settings_tab, bg=StyleManager.BG_ROOT)
+        settings_tabs.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        for name in ("CRM", "Octo Browser", "Dolphin Anty", "Google Play automation", "Telegram", "Интерфейс", "Файлы и папки", "Уведомления", "Дополнительно"):
+            settings_tabs.add(name, name)
+        self._settings_tab_bar = settings_tabs
+        settings_body = ttk.Frame(settings_page, style="Root.TFrame")
+        settings_body.grid(row=1, column=0, sticky="nsew")
+        settings_body.columnconfigure(0, weight=1)
+        self._settings_body = settings_body
+
+        self._statusbar = StatusBar(content, self._icons, self)
+        self._statusbar.grid(row=2, column=0, sticky="ew", pady=(6, 6))
+        content.rowconfigure(2, weight=0)
+
+        # legacy alias buttons used by set_busy
+        self.statistics_button = SoftButton(self)
+        self.open_octo_button = SoftButton(self)
+        self.automation_button = SoftButton(self)
+        self.import_button = self._topbar.load_button
+        self.export_button = SoftButton(self)
+        self.clear_button = SoftButton(self)
 
         self.input_text = tk.Text(self)
+        self._fill_manual_inline_example()
+        # Defer heavy logs/settings scan until the tab is opened the first time.
+        try:
+            from services.ui_prefs import load_ui_prefs
+
+            start_page = str(load_ui_prefs().get("default_page") or "dashboard")
+        except Exception:
+            start_page = "dashboard"
+        if start_page not in self._pages:
+            start_page = "dashboard"
+        self._activate_nav(start_page)
         self._update_stat_cards()
+        self._update_status_bar_metrics()
+        try:
+            from ui.clipboard import bind_widget_tree
+
+            bind_widget_tree(self)
+        except Exception:
+            pass
+
+    def _wire_crm_sync_controls(self) -> None:
+        sidebar = getattr(self, "_sidebar", None)
+        if sidebar is None:
+            return
+        refresh = getattr(sidebar, "_crm_refresh", None)
+        if refresh is None:
+            return
+
+        def on_refresh(_event=None) -> None:
+            self.start_background_crm_sync(force=True, reason="sidebar")
+
+        refresh.bind("<Button-1>", on_refresh)
+        refresh.configure(cursor="hand2")
+
+    def _schedule_crm_sync(self, *, initial: bool = False) -> None:
+        if self._sync_job is not None:
+            try:
+                self.after_cancel(self._sync_job)
+            except Exception:
+                pass
+            self._sync_job = None
+        try:
+            from services.ui_prefs import load_ui_prefs
+
+            prefs = load_ui_prefs()
+        except Exception:
+            return
+        if not bool(prefs.get("sync_auto")):
+            self._update_crm_sidebar_status(idle=True)
+            return
+        try:
+            interval_min = max(5, int(prefs.get("sync_interval_min") or 30))
+        except (TypeError, ValueError):
+            interval_min = 30
+        delay_ms = 5_000 if initial else interval_min * 60_000
+        self._sync_job = self.after(delay_ms, self._crm_sync_tick)
+
+    def _crm_sync_tick(self) -> None:
+        self._sync_job = None
+        self.start_background_crm_sync(reason="timer")
+        self._schedule_crm_sync(initial=False)
+
+    def start_background_crm_sync(self, *, force: bool = False, reason: str = "manual") -> None:
+        """Quiet CRM refresh: does not clear the list or take the busy lock."""
+        if self._sync_in_flight:
+            if force:
+                ToastNotification.show(self, "Синхронизация CRM уже выполняется", kind="info")
+            return
+        if self._is_busy:
+            if force:
+                ToastNotification.show(self, "Дождитесь окончания текущей операции", kind="warning")
+            return
+        self._sync_in_flight = True
+        self._sync_generation += 1
+        generation = self._sync_generation
+        self._update_crm_sidebar_status(syncing=True)
+        if reason in {"manual", "settings", "sidebar"}:
+            self.status_label.configure(text="Фоновая синхронизация CRM...")
+        threading.Thread(target=self._background_sync_worker, args=(generation,), daemon=True).start()
+        self.after(100, self._poll_queue)
+
+    def _background_sync_worker(self, generation: int) -> None:
+        try:
+            targets = load_consoles_from_site()
+            self._queue.put(("sync_done", (generation, targets)))
+        except Exception as error:
+            self._queue.put(("sync_error", (generation, str(error))))
+
+    def _merge_crm_targets(self, remote: list[CheckTarget]) -> tuple[list[CheckTarget], dict[str, int]]:
+        from services.ui_prefs import load_ui_prefs
+
+        prefs = load_ui_prefs()
+        sync_statuses = bool(prefs.get("sync_statuses", True))
+        cleanup = bool(prefs.get("sync_cleanup_stale"))
+        policy = str(prefs.get("sync_conflict_policy") or "crm_wins")
+
+        local_by_id = {t.console_id: t for t in self._targets if t.console_id}
+        remote_ids = {t.console_id for t in remote if t.console_id}
+        merged: list[CheckTarget] = []
+        stats = {"added": 0, "updated": 0, "kept": 0, "removed": 0}
+
+        for remote_target in remote:
+            local = local_by_id.get(remote_target.console_id)
+            if local is None:
+                merged.append(remote_target)
+                stats["added"] += 1
+                continue
+
+            updated = CheckTarget(
+                url=local.url,
+                profile=local.profile,
+                console_id=local.console_id,
+                upload_status=local.upload_status,
+                uuid=local.uuid,
+                octo_status=local.octo_status,
+                uploaded_at=local.uploaded_at,
+                moderation_sent_at=local.moderation_sent_at,
+                last_checked_at=local.last_checked_at,
+                browser_type=getattr(local, "browser_type", BROWSER_OCTO) or BROWSER_OCTO,
+            )
+            if sync_statuses:
+                if policy == "local_wins":
+                    if not updated.upload_status:
+                        updated.upload_status = remote_target.upload_status
+                    if not updated.uploaded_at:
+                        updated.uploaded_at = remote_target.uploaded_at
+                    if not updated.moderation_sent_at:
+                        updated.moderation_sent_at = remote_target.moderation_sent_at
+                    if (not updated.url) and remote_target.url:
+                        updated.url = remote_target.url
+                    if (not updated.profile) and remote_target.profile:
+                        updated.profile = remote_target.profile
+                else:
+                    updated.url = remote_target.url or updated.url
+                    updated.profile = remote_target.profile or updated.profile
+                    updated.upload_status = remote_target.upload_status or updated.upload_status
+                    updated.uploaded_at = remote_target.uploaded_at or updated.uploaded_at
+                    updated.moderation_sent_at = remote_target.moderation_sent_at or updated.moderation_sent_at
+            if remote_target.uuid and remote_target.uuid != "—":
+                if policy != "local_wins" or not updated.uuid or updated.uuid == "—":
+                    updated.uuid = remote_target.uuid
+            remote_browser = normalize_browser_type(getattr(remote_target, "browser_type", ""))
+            if remote_browser:
+                if policy != "local_wins" or not getattr(updated, "browser_type", ""):
+                    updated.browser_type = remote_browser
+            merged.append(updated)
+            stats["updated"] += 1
+
+        if cleanup:
+            for local in self._targets:
+                if not local.console_id or local.console_id in remote_ids:
+                    continue
+                if str(local.console_id).startswith("manual-") or local.upload_status == "Ручной ввод":
+                    merged.append(local)
+                    stats["kept"] += 1
+                else:
+                    stats["removed"] += 1
+        else:
+            for local in self._targets:
+                if local.console_id and local.console_id not in remote_ids:
+                    merged.append(local)
+                    stats["kept"] += 1
+
+        return merged, stats
+
+    def _update_crm_sidebar_status(self, *, syncing: bool = False, idle: bool = False, error: str = "") -> None:
+        sidebar = getattr(self, "_sidebar", None)
+        if sidebar is None:
+            return
+        if syncing:
+            sidebar.crm_label.configure(text="CRM синхронизация…", fg=StyleManager.ACCENT_AMBER)
+            return
+        if error:
+            sidebar.crm_label.configure(text="CRM ошибка синхронизации", fg=StyleManager.ACCENT_RED)
+            sidebar.crm_time.configure(text=error[:48])
+            return
+        if idle and not self._last_crm_sync_at:
+            sidebar.crm_label.configure(text="CRM ожидает синхронизации", fg=StyleManager.TEXT)
+            return
+        sidebar.crm_label.configure(text="CRM синхронизирован", fg=StyleManager.TEXT)
+        if self._last_crm_sync_at:
+            sidebar.crm_time.configure(text=self._last_crm_sync_at)
+
+    def _fill_manual_inline_example(self) -> None:
+        if self.manual_inline_text.get("1.0", tk.END).strip():
+            return
+        self.manual_inline_text.insert(
+            "1.0",
+            "# Форматы:\n"
+            "# UUID\n"
+            "7e62a7a98c154b57ae170485ef46056e\n\n"
+            "# ссылка профиль UUID\n"
+            "# https://play.google.com/console/u/0/developers/123/app/456  UK_01.01.2026.01  7e62a7a98c154b57ae170485ef46056e\n",
+        )
+
+    def _apply_manual_inline_targets(self) -> None:
+        raw_text = self.manual_inline_text.get("1.0", tk.END)
+        try:
+            targets = load_manual_targets(raw_text, load_config())
+        except (ValueError, RuntimeError) as error:
+            messagebox.showerror("Ручная загрузка", str(error), parent=self)
+            return
+        self._targets = targets
+        self._last_import_summary = {
+            "rows": len(targets),
+            "new": len(targets),
+            "updates": 0,
+            "duplicates": 0,
+            "errors": 0,
+        }
+        self._fill_consoles(targets)
+        self.result_panel.set_data([])
+        self.status_label.configure(text="Готово")
+        self.quick_stat_label.configure(text=f"Загружено вручную: {len(targets)}")
+        append_import_event(source="ручная загрузка", rows=len(targets), new=len(targets), note="Ручной ввод")
+        ToastNotification.show(self, f"Загружено вручную: {len(targets)}", kind="success")
+        self._activate_nav("dashboard")
+
+    def _show_statistics_dataset(self, dataset, source_text: str) -> None:
+        self._statistics_dataset = dataset
+        if self._statistics_panel is None:
+            self._statistics_panel = UploadStatisticsPanel(
+                self._pages["statistics"],
+                dataset.dashboard,
+                source_text=source_text,
+                on_reload=self._reload_efficiency_statistics,
+                on_open_report=self.open_stats_report_dialog,
+            )
+            self._statistics_panel.grid(row=0, column=0, sticky="nsew")
+        else:
+            self._statistics_panel.set_dashboard(dataset.dashboard, source_text=source_text)
+        if self._statistics_empty is not None and self._statistics_empty.winfo_exists():
+            self._statistics_empty.grid_remove()
+        self._update_status_bar_metrics()
+        self._activate_nav("statistics")
+
+    def _reload_efficiency_statistics(self, date_from: str, date_until: str, granularity: str) -> None:
+        self.start_load_statistics(
+            activate=True,
+            date_from=date_from,
+            date_until=date_until,
+            granularity=granularity,
+        )
+
+    def open_stats_report_dialog(self) -> None:
+        from services.efficiency import EfficiencyDashboard
+        from services.stats_report import geo_from_profile_name
+        from ui.pages.stats_report_dialog import StatsReportDialog
+
+        def fetch_dashboard(start, end):
+            dataset = load_upload_statistics_from_site(
+                date_from=start,
+                date_until=end,
+                granularity="day",
+            )
+            raw = dataset.dashboard
+            dashboard = EfficiencyDashboard.from_dict(raw) if isinstance(raw, dict) else raw
+            # Keep main statistics panel in sync when report loads a period.
+            try:
+                self.after(
+                    0,
+                    lambda: self._show_statistics_dataset(
+                        dataset,
+                        f"CRM efficiency-dashboard · отчёт {start.strftime('%d.%m.%Y')}–{end.strftime('%d.%m.%Y')}",
+                    ),
+                )
+            except Exception:
+                pass
+            return dashboard
+
+        def get_geo_counts(start, end):
+            # Best-effort GEO from currently loaded consoles with ban status.
+            # Efficiency dashboard itself does not expose GEO.
+            from collections import Counter
+
+            counter: Counter[str] = Counter()
+            for target in getattr(self, "_targets", []) or []:
+                status = str(getattr(target, "upload_status", "") or "").casefold()
+                if "бан" not in status and "ban" not in status:
+                    continue
+                geo = geo_from_profile_name(str(getattr(target, "profile", "") or ""))
+                if geo:
+                    counter[geo] += 1
+            return dict(counter)
+
+        initial = None
+        dataset = getattr(self, "_statistics_dataset", None)
+        if dataset is not None and dataset.dashboard:
+            raw = dataset.dashboard
+            initial = EfficiencyDashboard.from_dict(raw) if isinstance(raw, dict) else raw
+
+        StatsReportDialog(
+            self,
+            fetch_dashboard=fetch_dashboard,
+            get_geo_counts=get_geo_counts,
+            initial_dashboard=initial,
+        )
+
+    def _refresh_logs_page(self) -> None:
+        if self._logs_tree is None:
+            return
+        from services.logs_util import list_log_sessions
+
+        self._logs_tree.delete(*self._logs_tree.get_children())
+        for session in list_log_sessions("logs", limit=40):
+            size_label = f"~{session.line_estimate} / {session.size/1024:.1f} КБ"
+            self._logs_tree.insert(
+                "",
+                tk.END,
+                text=session.rel,
+                values=(session.modified.strftime("%d.%m.%Y %H:%M"), size_label),
+            )
+        if self._logs_tree.get_children():
+            first = self._logs_tree.get_children()[0]
+            self._logs_tree.selection_set(first)
+            self._show_selected_log_file()
+
+    def _show_selected_log_file(self) -> None:
+        if self._logs_tree is None or self._log_viewer_text is None:
+            return
+        selection = self._logs_tree.selection()
+        if not selection:
+            return
+        from services.logs_util import read_log_tail
+
+        rel = self._logs_tree.item(selection[0], "text")
+        path = Path("logs") / rel
+        content = read_log_tail(path)
+        self._log_raw_content = content
+        lines = content.splitlines()
+        errors = sum(1 for line in lines if "ERROR" in line.upper())
+        warnings = sum(1 for line in lines if "WARN" in line.upper())
+        if hasattr(self, "_log_run_title"):
+            self._log_run_title.configure(text=f"Run · {rel}")
+        if hasattr(self, "_log_run_meta"):
+            if path.exists():
+                stat = path.stat()
+                shown = len(lines)
+                self._log_run_meta.configure(
+                    text=f"Начало: {datetime.fromtimestamp(stat.st_mtime).strftime('%d.%m.%Y %H:%M:%S')}  ·  файл {rel}"
+                )
+                if hasattr(self, "_log_stat_labels"):
+                    self._log_stat_labels["lines"].configure(text=str(shown))
+                    self._log_stat_labels["errors"].configure(text=str(errors), fg=StyleManager.ACCENT_RED if errors else StyleManager.TEXT)
+                    self._log_stat_labels["warnings"].configure(text=str(warnings), fg=StyleManager.ACCENT_AMBER if warnings else StyleManager.TEXT)
+                    self._log_stat_labels["size"].configure(text=f"{stat.st_size/1024:.1f} КБ")
+            else:
+                self._log_run_meta.configure(text="")
+        self._apply_log_filters()
+
+    def _apply_log_filters(self) -> None:
+        if self._log_viewer_text is None:
+            return
+        content = getattr(self, "_log_raw_content", "") or ""
+        level = getattr(self, "_log_level_var", tk.StringVar(value="Все уровни")).get()
+        query = getattr(self, "_log_search_var", tk.StringVar()).get().strip().casefold()
+        self._log_viewer_text.configure(state="normal")
+        self._log_viewer_text.delete("1.0", tk.END)
+        for line in content.splitlines(True):
+            upper = line.upper()
+            if level != "Все уровни" and level not in upper:
+                continue
+            if query and query not in line.casefold():
+                continue
+            tag = None
+            for name in ("ERROR", "WARN", "SUCCESS", "INFO"):
+                if name in upper:
+                    tag = name
+                    break
+            if tag:
+                self._log_viewer_text.insert(tk.END, line, tag)
+            else:
+                self._log_viewer_text.insert(tk.END, line)
+        self._log_viewer_text.configure(state="disabled")
+
+    def _render_settings_page(self) -> None:
+        body = getattr(self, "_settings_body", None)
+        if body is None:
+            return
+        from ui.pages.settings_page import SettingsController
+
+        if self._settings_controller is None:
+            self._settings_controller = SettingsController(self)
+        tab = getattr(self, "_settings_tab_var", tk.StringVar(value="CRM")).get()
+        self._settings_controller.render(body, tab)
+        try:
+            from ui.clipboard import bind_widget_tree
+
+            bind_widget_tree(body)
+        except Exception:
+            pass
+
+    def _activate_nav(self, key: str) -> None:
+        page_key = key if key in self._pages else "dashboard"
+        if key == self._current_nav and page_key in self._pages:
+            # Already on this page — avoid expensive chrome/redraw work.
+            if key == "automation" and not self._automation_initialized:
+                self.open_automation_window()
+            return
+
+        page = self._pages.get(page_key)
+        if page is not None:
+            page.tkraise()
+        titles = {
+            "dashboard": ("Дашборд", "Мониторинг консолей Google Play и статусов публикаций"),
+            "consoles": ("Консоли", "Управление консолями Google Play и их статусами"),
+            "statistics": ("Статистика", "CRM-аналитика загрузок, модерации и публикаций"),
+            "automation": ("Автоматизация", "Запуск и настройка Google Play automation"),
+            "report": ("Отчёт", "Ежедневный отчёт и отправка в Telegram от вашего аккаунта"),
+            "import": ("Импорт/экспорт", "Импортируйте или экспортируйте данные консолей и профилей"),
+            "logs": ("Логи", "Просмотр и анализ журналов работы системы и задач"),
+            "settings": ("Настройки", "CRM, Octo Browser, Telegram, автоматизация и интерфейс"),
+        }
+        title, subtitle = titles.get(key, titles.get(page_key, ("Google Play Automation Suite", "")))
+        self.page_title.configure(text=title)
+        self.page_subtitle.configure(text=subtitle)
+        self._current_nav = key
+        if hasattr(self, "_sidebar"):
+            self._sidebar.set_active(key)
+        if hasattr(self, "_topbar"):
+            self._topbar.set_context(key)
+        if key == "logs":
+            # Refresh at most once every 15s unless tree is empty.
+            now = datetime.now().timestamp()
+            if not self._logs_tree.get_children() or now - getattr(self, "_logs_loaded_at", 0) > 15:
+                self._refresh_logs_page()
+                self._logs_loaded_at = now
+        elif key == "report":
+            page = getattr(self, "_report_page", None)
+            if page is not None:
+                try:
+                    page.reload_from_storage()
+                except Exception:
+                    pass
+        elif key == "settings":
+            if not getattr(self, "_settings_rendered", False):
+                self._render_settings_page()
+                self._settings_rendered = True
+
+    def _handle_nav(self, key: str) -> None:
+        if key == "statistics":
+            self._activate_nav("statistics")
+            # Load CRM stats only when there is no cached dataset yet.
+            if self._statistics_dataset is None and not self._is_busy:
+                self.start_load_statistics(activate=False)
+            return
+        if key == "automation":
+            self.open_automation_window()
+            return
+        if key == "logs":
+            self._open_logs_viewer()
+            return
+        if key == "settings":
+            self._open_settings_dialog()
+            return
+        self._activate_nav(key)
+
+    def _copy_detail_uuid(self) -> None:
+        uuid = getattr(self, "_detail_uuid_full", "") or ""
+        if not uuid or uuid == "—":
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(uuid)
+            from ui.theme import ToastNotification
+
+            ToastNotification.show(self, "UUID скопирован", kind="success")
+        except Exception:
+            pass
+
+    def _on_console_row_selected(self, row: dict | None) -> None:
+        if not hasattr(self, "_detail_title"):
+            return
+        from ui.components import status_kind_from_text
+
+        def clear_tags() -> None:
+            if hasattr(self, "_detail_tags"):
+                for child in self._detail_tags.winfo_children():
+                    child.destroy()
+
+        if row is None:
+            if hasattr(self, "_detail_content"):
+                self._detail_content.pack_forget()
+            if hasattr(self, "_detail_empty"):
+                self._detail_empty.pack(fill=tk.BOTH, expand=True)
+            self._detail_uuid_full = ""
+            return
+
+        if hasattr(self, "_detail_empty"):
+            self._detail_empty.pack_forget()
+        if hasattr(self, "_detail_content") and not self._detail_content.winfo_ismapped():
+            self._detail_content.pack(fill=tk.BOTH, expand=True)
+
+        profile = str(row.get("profile") or "—")
+        status = str(row.get("upload_status") or "—")
+        uuid = str(row.get("uuid") or "—")
+        self._detail_uuid_full = uuid
+        kind = status_kind_from_text(status)
+        self._detail_title.configure(text=profile)
+        if hasattr(self, "_detail_badge"):
+            self._detail_badge.set_text(status, kind)
+        self._detail_status.configure(text=status)
+
+        region = "—"
+        parts = profile.split("_")
+        if len(parts) >= 2 and len(parts[1]) == 2:
+            region = parts[1]
+
+        fields = getattr(self, "_detail_field_vars", {})
+        if "browser" in fields:
+            fields["browser"].configure(text=str(row.get("browser") or "Octo"))
+        if "uuid" in fields:
+            fields["uuid"].configure(text=uuid if len(uuid) <= 22 else f"{uuid[:10]}…{uuid[-8:]}", fg=StyleManager.TEXT_UUID)
+        if "region" in fields:
+            fields["region"].configure(text=region)
+        if "octo" in fields:
+            fields["octo"].configure(text=str(row.get("octo") or "—"))
+        if "moderation" in fields:
+            fields["moderation"].configure(text=str(row.get("moderation_sent_at") or "—"))
+        if "checked" in fields:
+            fields["checked"].configure(text=str(row.get("last_checked_at") or "—"))
+        if "url" in fields:
+            fields["url"].configure(text=str(row.get("url") or "—")[:64])
+        if "apps" in fields:
+            apps = row.get("apps") or row.get("app_count") or "—"
+            fields["apps"].configure(text=str(apps))
+
+        clear_tags()
+        for tag_text, tag_kind in (
+            (status, kind),
+            (f"GEO {region}", "info") if region != "—" else ("", ""),
+            (str(row.get("browser") or "Profile ID"), "muted") if uuid not in {"", "—"} else ("", ""),
+        ):
+            if not tag_text:
+                continue
+            chip_bg = {
+                "moderation": "#3A2E14",
+                "publication": "#241A40",
+                "ok": "#143328",
+                "error": "#3A1A20",
+                "ban": "#3A1A20",
+                "info": "#14253A",
+                "muted": StyleManager.BG_SURFACE,
+            }.get(tag_kind, StyleManager.BG_SURFACE)
+            chip_fg = {
+                "moderation": StyleManager.ACCENT_AMBER,
+                "publication": StyleManager.ACCENT_PURPLE,
+                "ok": StyleManager.ACCENT_EMERALD,
+                "error": StyleManager.ACCENT_RED,
+                "ban": StyleManager.ACCENT_RED,
+                "info": StyleManager.ACCENT_BLUE,
+                "muted": StyleManager.TEXT_MUTED,
+            }.get(tag_kind, StyleManager.TEXT_MUTED)
+            tk.Label(self._detail_tags, text=tag_text, bg=chip_bg, fg=chip_fg, font=("Segoe UI", 8, "bold"), padx=8, pady=3).pack(side=tk.LEFT, padx=(0, 6), pady=2)
+
+        activity_lines = []
+        if row.get("last_checked_at") and row.get("last_checked_at") not in {"", "—"}:
+            activity_lines.append(f"Проверка · {row.get('last_checked_at')}")
+        if row.get("moderation_sent_at") and row.get("moderation_sent_at") not in {"", "—"}:
+            activity_lines.append(f"Модерация · {row.get('moderation_sent_at')}")
+        if row.get("octo"):
+            activity_lines.append(f"Octo · {row.get('octo')}")
+        if hasattr(self, "_detail_activity"):
+            self._detail_activity.configure(text="\n".join(activity_lines) if activity_lines else "Активность отсутствует")
+        if hasattr(self, "_detail_body"):
+            self._detail_body.configure(text="")
+        self._refresh_consoles_bulk_label()
+
+    def _refresh_consoles_bulk_label(self, *_args) -> None:
+        if not hasattr(self, "_consoles_selected_label"):
+            return
+        checked = 0
+        total = len(getattr(self, "_targets", []) or [])
+        panel = getattr(self, "consoles_page_panel", None)
+        if panel is not None:
+            try:
+                checked = len(panel.get_checked_items())
+            except Exception:
+                checked = 0
+            try:
+                total = len(getattr(panel, "_all_items", []) or total)
+            except Exception:
+                pass
+        self._consoles_selected_label.configure(text=f"Выбрано: {checked} · Консолей: {total}")
+
+    def _update_status_bar_metrics(self) -> None:
+        if not hasattr(self, "_statusbar"):
+            return
+        moderation = 0
+        for target in self._targets:
+            status = (target.upload_status or "").lower()
+            if any(x in status for x in ("модер", "review", "draft", "чернов")):
+                moderation += 1
+        last_check = "—"
+        for target in self._targets:
+            if target.last_checked_at:
+                last_check = target.last_checked_at
+                break
+        dataset = getattr(self, "_statistics_dataset", None)
+        banned = "—"
+        stock = "—"
+        days7 = "—"
+        days30 = "—"
+        if dataset is not None:
+            try:
+                dashboard = getattr(dataset, "dashboard", None) or {}
+                totals = dict(dashboard.get("totals") or {})
+                banned_count = int(totals.get("upload_banned") or 0)
+                stock_count = int(totals.get("warehouse_clean") or 0) + int(totals.get("warehouse_with_app") or 0) + int(
+                    totals.get("warehouse_sold") or 0
+                )
+                if not banned_count:
+                    for card in dashboard.get("cards") or []:
+                        if str(card.get("key") or "") == "upload":
+                            for item in card.get("items") or []:
+                                if str(item.get("key") or "") == "banned" or "бан" in str(item.get("label") or "").lower():
+                                    banned_count = int(item.get("value") or 0)
+                        if str(card.get("key") or "") == "warehouse":
+                            stock_count = sum(int(item.get("value") or 0) for item in (card.get("items") or []))
+                banned = banned_count
+                stock = stock_count
+                days7 = "—"
+                days30 = "—"
+            except Exception:
+                pass
+        self._statusbar.update_metrics(
+            moderation=moderation if self._targets else "—",
+            days7=days7,
+            days30=days30,
+            banned=banned,
+            stock=stock,
+            last_check=last_check,
+        )
+        if hasattr(self, "_sidebar") and self._targets:
+            self._sidebar.crm_time.configure(text=datetime.now().strftime("%d.%m.%Y %H:%M"))
+
+    def _download_csv_template(self) -> None:
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")], initialfile="consoles_template.csv")
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8-sig", newline="") as file:
+            writer = csv.writer(file, delimiter=";")
+            writer.writerow(["Профиль", "UUID", "Браузер", "Статус", "url", "В модерку"])
+            writer.writerow(["EXAMPLE_UK_01.01.2026.01", "00000000000000000000000000000000", "octo", "В модерации", "", ""])
+            writer.writerow(["DOLF_LV_01.01.2026.01", "123456789", "dolphin", "В модерации", "", ""])
+        ToastNotification.show(self, f"Шаблон сохранён: {os.path.basename(path)}", kind="success")
+
+    def _paste_manual_clipboard(self) -> None:
+        try:
+            value = self.clipboard_get()
+        except tk.TclError:
+            value = self._read_clipboard()
+        if value:
+            self.manual_inline_text.delete("1.0", tk.END)
+            self.manual_inline_text.insert("1.0", value)
+
+    def _copy_log_viewer(self) -> None:
+        if self._log_viewer_text is None:
+            return
+        content = self._log_viewer_text.get("1.0", tk.END).strip()
+        if content:
+            self.clipboard_clear()
+            self.clipboard_append(content)
+            ToastNotification.show(self, "Лог скопирован", kind="success")
+
+    def _clear_log_viewer(self) -> None:
+        if self._log_viewer_text is None:
+            return
+        self._log_viewer_text.configure(state="normal")
+        self._log_viewer_text.delete("1.0", tk.END)
+        self._log_viewer_text.configure(state="disabled")
+
+    def _switch_settings_tab(self, name: str) -> None:
+        if hasattr(self, "_settings_tab_var"):
+            if self._settings_tab_var.get() == name and getattr(self, "_settings_rendered", False):
+                return
+            self._settings_tab_var.set(name)
+        if hasattr(self, "_settings_tab_bar"):
+            self._settings_tab_bar.select(name, notify=False)
+        self._render_settings_page()
+        self._settings_rendered = True
+
+    def _save_settings_json(self, file_name: str) -> None:
+        """Deprecated: settings are saved via SettingsController form actions."""
+        messagebox.showinfo("Настройки", "Используйте кнопку «Сохранить» на вкладке настроек.", parent=self)
+
+    def _open_logs_viewer(self) -> None:
+        self._activate_nav("logs")
+
+    def _open_settings_dialog(self) -> None:
+        self._activate_nav("settings")
 
     def _update_stat_cards(self) -> None:
         total = len(self._targets)
@@ -1318,6 +2815,92 @@ class AppChecker(tk.Tk):
             "errors": errors,
             "unchecked": unchecked,
         })
+        self._refresh_dashboard_panels()
+        if hasattr(self, "dashboard_analytics"):
+            self.dashboard_analytics.update_from_targets(self._targets, getattr(self, "_last_results", []))
+        self._update_status_bar_metrics()
+
+    def _refresh_dashboard_panels(self) -> None:
+        attn = getattr(self, "_dash_attention", None)
+        recent = getattr(self, "_dash_recent", None)
+        if attn is None or recent is None:
+            return
+        for child in attn.winfo_children():
+            child.destroy()
+        for child in recent.winfo_children():
+            child.destroy()
+
+        from datetime import datetime, timedelta
+
+        from ui.components import EmptyState, status_kind_from_text
+
+        problems: list[tuple[str, str, str]] = []
+        now = datetime.now()
+        for target in self._targets:
+            status = target.upload_status or ""
+            kind = status_kind_from_text(status)
+            days = "—"
+            raw = target.moderation_sent_at or target.uploaded_at or ""
+            sent = None
+            try:
+                if "." in raw[:5]:
+                    sent = datetime.strptime(raw[:16], "%d.%m.%Y %H:%M")
+                else:
+                    sent = datetime.fromisoformat(raw.replace("Z", "")[:19])
+                days = str(max(0, (now - sent).days))
+            except Exception:
+                pass
+            if kind in {"error", "ban"}:
+                problems.append((target.profile, status or "Ошибка", days))
+            elif not (target.uuid and target.uuid not in {"", "—"}):
+                problems.append((target.profile, "Нет UUID", days))
+            elif sent is not None and (now - sent) > timedelta(days=7) and kind in {"moderation", "publication", "unchecked", "muted"}:
+                problems.append((target.profile, "Без финального статуса >7 дн.", days))
+            if len(problems) >= 6:
+                break
+
+        if not problems:
+            EmptyState(
+                attn,
+                title="Проблем нет",
+                description="Консоли в рабочем состоянии. Список появится при ошибках или зависших проверках.",
+                icon="check",
+                icons=self._icons,
+                bg=StyleManager.BG_CARD,
+            ).pack(fill=tk.BOTH, expand=True)
+        else:
+            for profile, issue, days in problems:
+                row = tk.Frame(attn, bg=StyleManager.BG_SURFACE, padx=8, pady=6)
+                row.pack(fill=tk.X, pady=2)
+                tk.Label(row, text=profile, bg=StyleManager.BG_SURFACE, fg=StyleManager.TEXT, font=StyleManager.FONT_SMALL, anchor="w").pack(side=tk.LEFT)
+                tk.Label(row, text=issue, bg=StyleManager.BG_SURFACE, fg=StyleManager.ACCENT_AMBER, font=StyleManager.FONT_TINY).pack(side=tk.LEFT, padx=(8, 0))
+                tk.Label(row, text=f"{days} дн.", bg=StyleManager.BG_SURFACE, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_TINY).pack(side=tk.RIGHT)
+
+        results = list(getattr(self, "_last_results", []) or [])[-8:]
+        if not results:
+            EmptyState(
+                recent,
+                title="Проверок пока нет",
+                description="Запустите проверку консолей — последние итоги появятся здесь.",
+                icon="clock",
+                icons=self._icons,
+                primary_text="Проверить все",
+                primary_command=self.start_check,
+                bg=StyleManager.BG_CARD,
+            ).pack(fill=tk.BOTH, expand=True)
+        else:
+            for result in reversed(results):
+                row = tk.Frame(recent, bg=StyleManager.BG_SURFACE, padx=8, pady=6)
+                row.pack(fill=tk.X, pady=2)
+                profile = getattr(result, "profile", None) or getattr(getattr(result, "target", None), "profile", "—")
+                status = getattr(result, "status", "—")
+                checked = getattr(result, "checked_at", "—")
+                error = (getattr(result, "error", "") or "")[:40]
+                tk.Label(row, text=str(profile), bg=StyleManager.BG_SURFACE, fg=StyleManager.TEXT, font=StyleManager.FONT_SMALL, anchor="w").pack(side=tk.LEFT)
+                tk.Label(row, text=str(status), bg=StyleManager.BG_SURFACE, fg=StyleManager.TEXT_SECONDARY, font=StyleManager.FONT_TINY).pack(side=tk.LEFT, padx=(8, 0))
+                tk.Label(row, text=str(checked), bg=StyleManager.BG_SURFACE, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_TINY).pack(side=tk.RIGHT)
+                if error:
+                    tk.Label(row, text=error, bg=StyleManager.BG_SURFACE, fg=StyleManager.ACCENT_RED, font=StyleManager.FONT_TINY).pack(side=tk.RIGHT, padx=(0, 8))
 
     def _schedule_stat_cards_update(self) -> None:
         if self._stat_cards_job is not None:
@@ -1327,6 +2910,17 @@ class AppChecker(tk.Tk):
     def _run_stat_cards_update(self) -> None:
         self._stat_cards_job = None
         self._update_stat_cards()
+
+    def _copy_result_profile(self, row_data: dict) -> None:
+        profile = str(row_data.get("profile") or "").strip()
+        if not profile:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(profile)
+            ToastNotification.show(self, "Профиль скопирован", kind="success")
+        except Exception:
+            pass
 
     def show_details_modal(self, row_data):
         win = tk.Toplevel(self)
@@ -1347,12 +2941,14 @@ class AppChecker(tk.Tk):
         apps_text.insert("1.0", row_data.get("apps", ""))
         apps_text.configure(state="disabled")
         apps_text.pack(fill=tk.X, pady=(4, 10))
+        self._bind_clipboard_text(apps_text, readonly=True)
 
         ttk.Label(frame, text="Ошибка / детали", style="SectionTitle.TLabel").pack(anchor=tk.W)
         err_text = StyleManager.text_widget(frame, height=6, wrap=tk.WORD)
         err_text.insert("1.0", row_data.get("error", "") + "\n\n" + row_data.get("details", ""))
         err_text.configure(state="disabled")
         err_text.pack(fill=tk.BOTH, expand=True, pady=(4, 10))
+        self._bind_clipboard_text(err_text, readonly=True)
 
         btn_frame = ttk.Frame(frame, style="Root.TFrame")
         btn_frame.pack(fill=tk.X)
@@ -1369,10 +2965,10 @@ class AppChecker(tk.Tk):
             )
             ToastNotification.show(win, "Скопировано", kind="success")
 
-        ttk.Button(btn_frame, text="Копировать всё", style="Secondary.TButton", command=copy_all).pack(side=tk.LEFT)
+        SoftButton(btn_frame, text="Копировать всё", style="Secondary.TButton", command=copy_all).pack(side=tk.LEFT)
         if row_data.get("url"):
-            ttk.Button(btn_frame, text="Открыть ссылку", style="Secondary.TButton", command=lambda: open_external_url(row_data["url"])).pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Button(btn_frame, text="Закрыть", style="Primary.TButton", command=win.destroy).pack(side=tk.RIGHT)
+            SoftButton(btn_frame, text="Открыть ссылку", style="Secondary.TButton", command=lambda: open_external_url(row_data["url"])).pack(side=tk.LEFT, padx=(8, 0))
+        SoftButton(btn_frame, text="Закрыть", style="Primary.TButton", command=win.destroy).pack(side=tk.RIGHT)
 
     def _setup_text_actions(self) -> None:
         pass
@@ -1394,6 +2990,34 @@ class AppChecker(tk.Tk):
         if sys.platform == "win32":
             return self._read_clipboard_win32()
         return ""
+
+    def _write_clipboard(self, text: str, widget: tk.Misc | None = None) -> None:
+        value = str(text or "")
+        if not value:
+            return
+        owners: list[tk.Misc] = []
+        if widget is not None:
+            try:
+                owners.append(widget.winfo_toplevel())
+            except tk.TclError:
+                pass
+            owners.append(widget)
+        owners.append(self)
+        seen: set[int] = set()
+        for owner in owners:
+            oid = id(owner)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            try:
+                owner.clipboard_clear()
+                owner.clipboard_append(value)
+                # Without update Tk on Windows often keeps the clipboard empty for other apps.
+                owner.update_idletasks()
+            except tk.TclError:
+                continue
+        if sys.platform == "win32":
+            self._write_clipboard_win32(value)
 
     @staticmethod
     def _read_clipboard_win32() -> str:
@@ -1422,183 +3046,54 @@ class AppChecker(tk.Tk):
         except OSError:
             return ""
 
+    @staticmethod
+    def _write_clipboard_win32(text: str) -> None:
+        try:
+            import ctypes
+
+            CF_UNICODETEXT = 13
+            GMEM_MOVEABLE = 0x0002
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            data = (text.replace("\n", "\r\n") + "\0").encode("utf-16-le")
+            if not user32.OpenClipboard(None):
+                return
+            try:
+                user32.EmptyClipboard()
+                handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+                if not handle:
+                    return
+                kernel32.GlobalLock.restype = ctypes.c_void_p
+                ptr = kernel32.GlobalLock(handle)
+                if not ptr:
+                    kernel32.GlobalFree(handle)
+                    return
+                try:
+                    ctypes.memmove(ptr, data, len(data))
+                finally:
+                    kernel32.GlobalUnlock(handle)
+                if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+                    kernel32.GlobalFree(handle)
+            finally:
+                user32.CloseClipboard()
+        except OSError:
+            return
+
+    @staticmethod
+    def _clipboard_control_action(event: tk.Event) -> str | None:
+        from ui.clipboard import control_action
+
+        return control_action(event)
+
     def _bind_clipboard_entry(self, entry: tk.Entry | ttk.Entry, *, readonly: bool = False) -> None:
-        def paste(_event: tk.Event | None = None) -> str:
-            if readonly:
-                return "break"
-            text = self._read_clipboard(entry)
-            if not text:
-                return "break"
-            try:
-                if entry.selection_present():
-                    entry.delete(tk.SEL_FIRST, tk.SEL_LAST)
-            except tk.TclError:
-                pass
-            entry.insert(tk.INSERT, text)
-            return "break"
+        from ui.clipboard import bind_entry
 
-        def copy(_event: tk.Event | None = None) -> str:
-            try:
-                if entry.selection_present():
-                    self.clipboard_clear()
-                    self.clipboard_append(entry.selection_get())
-            except tk.TclError:
-                pass
-            return "break"
-
-        def cut(_event: tk.Event | None = None) -> str:
-            if readonly:
-                return "break"
-            copy()
-            try:
-                if entry.selection_present():
-                    entry.delete(tk.SEL_FIRST, tk.SEL_LAST)
-            except tk.TclError:
-                pass
-            return "break"
-
-        def select_all(_event: tk.Event | None = None) -> str:
-            entry.select_range(0, tk.END)
-            entry.icursor(tk.END)
-            return "break"
-
-        def handle_control(event: tk.Event) -> str | None:
-            keycode = event.keycode
-            if keycode == 86 and not readonly:
-                return paste(event)
-            if keycode == 65:
-                return select_all(event)
-            if keycode == 67:
-                return copy(event)
-            if keycode == 88 and not readonly:
-                return cut(event)
-            keysym = event.keysym.lower()
-            if keysym == "v" and not readonly:
-                return paste(event)
-            if keysym == "a":
-                return select_all(event)
-            if keysym == "c":
-                return copy(event)
-            if keysym == "x" and not readonly:
-                return cut(event)
-            return None
-
-        entry.bind("<Control-v>", paste)
-        entry.bind("<Control-V>", paste)
-        entry.bind("<Control-Insert>", paste)
-        entry.bind("<Shift-Insert>", paste)
-        entry.bind("<Control-c>", copy)
-        entry.bind("<Control-C>", copy)
-        entry.bind("<Control-x>", cut)
-        entry.bind("<Control-X>", cut)
-        entry.bind("<Control-a>", select_all)
-        entry.bind("<Control-A>", select_all)
-        entry.bind("<Control-KeyPress>", handle_control)
-
-        menu = tk.Menu(entry, tearoff=False)
-        if not readonly:
-            menu.add_command(label="Вырезать", command=lambda: cut())
-            menu.add_command(label="Копировать", command=lambda: copy())
-            menu.add_command(label="Вставить", command=lambda: paste())
-            menu.add_separator()
-        else:
-            menu.add_command(label="Копировать", command=lambda: copy())
-            menu.add_separator()
-        menu.add_command(label="Выделить все", command=lambda: select_all())
-
-        def show_menu(event: tk.Event) -> str:
-            entry.focus_set()
-            menu.tk_popup(event.x_root, event.y_root)
-            return "break"
-
-        entry.bind("<Button-3>", show_menu)
+        bind_entry(entry, readonly=readonly)
 
     def _bind_clipboard_text(self, text_widget: tk.Text, *, readonly: bool = False) -> None:
-        def paste(_event: tk.Event | None = None) -> str:
-            if readonly:
-                return "break"
-            text = self._read_clipboard(text_widget)
-            if not text:
-                return "break"
-            try:
-                text_widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
-            except tk.TclError:
-                pass
-            text_widget.insert(tk.INSERT, text)
-            return "break"
+        from ui.clipboard import bind_text
 
-        def copy(_event: tk.Event | None = None) -> str:
-            try:
-                text_widget.event_generate("<<Copy>>")
-            except tk.TclError:
-                pass
-            return "break"
-
-        def cut(_event: tk.Event | None = None) -> str:
-            if readonly:
-                return "break"
-            try:
-                text_widget.event_generate("<<Cut>>")
-            except tk.TclError:
-                pass
-            return "break"
-
-        def select_all(_event: tk.Event | None = None) -> str:
-            text_widget.tag_add(tk.SEL, "1.0", tk.END)
-            text_widget.mark_set(tk.INSERT, "1.0")
-            text_widget.see(tk.INSERT)
-            return "break"
-
-        def handle_control(event: tk.Event) -> str | None:
-            keycode = event.keycode
-            if keycode == 86 and not readonly:
-                return paste(event)
-            if keycode == 65:
-                return select_all(event)
-            if keycode == 67:
-                return copy(event)
-            if keycode == 88 and not readonly:
-                return cut(event)
-            keysym = event.keysym.lower()
-            if keysym == "v" and not readonly:
-                return paste(event)
-            if keysym == "a":
-                return select_all(event)
-            if keysym == "c":
-                return copy(event)
-            if keysym == "x" and not readonly:
-                return cut(event)
-            return None
-
-        text_widget.bind("<Control-v>", paste)
-        text_widget.bind("<Control-V>", paste)
-        text_widget.bind("<Control-Insert>", paste)
-        text_widget.bind("<Shift-Insert>", paste)
-        text_widget.bind("<Control-c>", copy)
-        text_widget.bind("<Control-C>", copy)
-        text_widget.bind("<Control-x>", cut)
-        text_widget.bind("<Control-X>", cut)
-        text_widget.bind("<Control-a>", select_all)
-        text_widget.bind("<Control-A>", select_all)
-        text_widget.bind("<Control-KeyPress>", handle_control)
-
-        menu = tk.Menu(text_widget, tearoff=False)
-        if not readonly:
-            menu.add_command(label="Вырезать", command=lambda: cut())
-            menu.add_command(label="Копировать", command=lambda: copy())
-            menu.add_command(label="Вставить", command=lambda: paste())
-            menu.add_separator()
-        else:
-            menu.add_command(label="Копировать", command=lambda: copy())
-            menu.add_separator()
-        menu.add_command(label="Выделить все", command=lambda: select_all())
-
-        def show_menu(event: tk.Event) -> str:
-            text_widget.focus_set()
-            menu.tk_popup(event.x_root, event.y_root)
-            return "break"
-
-        text_widget.bind("<Button-3>", show_menu)
+        bind_text(text_widget, readonly=readonly)
 
     def set_busy(self, busy: bool, text: str) -> None:
         self._is_busy = busy
@@ -1622,6 +3117,9 @@ class AppChecker(tk.Tk):
     def start_load(self) -> None:
         if self._is_busy:
             return
+        # Invalidate quiet sync apply if a full reload starts
+        self._sync_generation += 1
+        self._sync_in_flight = False
 
         self.set_busy(True, "Вхожу в CRM и загружаю консоли...")
         self.console_panel.set_data([])
@@ -1631,16 +3129,38 @@ class AppChecker(tk.Tk):
         threading.Thread(target=self._load_worker, daemon=True).start()
         self.after(100, self._poll_queue)
 
-    def start_load_statistics(self) -> None:
+    def start_load_statistics(
+        self,
+        *,
+        activate: bool = True,
+        date_from: str | date | None = None,
+        date_until: str | date | None = None,
+        granularity: str = "day",
+    ) -> None:
+        if activate:
+            self._activate_nav("statistics")
         if self._is_busy:
             return
-        self.set_busy(True, "Загружаю статистику из CRM...")
-        threading.Thread(target=self._statistics_worker, daemon=True).start()
+        self.set_busy(True, "Загружаю дашборд эффективности из CRM...")
+        threading.Thread(
+            target=self._statistics_worker,
+            kwargs={"date_from": date_from, "date_until": date_until, "granularity": granularity},
+            daemon=True,
+        ).start()
         self.after(100, self._poll_queue)
 
-    def _statistics_worker(self) -> None:
+    def _statistics_worker(
+        self,
+        date_from: str | date | None = None,
+        date_until: str | date | None = None,
+        granularity: str = "day",
+    ) -> None:
         try:
-            dataset = load_upload_statistics_from_site()
+            dataset = load_upload_statistics_from_site(
+                date_from=date_from,
+                date_until=date_until,
+                granularity=granularity,
+            )
             self._queue.put(("statistics_done", dataset))
         except Exception as error:
             self._queue.put(("error", str(error)))
@@ -1803,9 +3323,9 @@ class AppChecker(tk.Tk):
 
         buttons = ttk.Frame(frame, style="Card.TFrame")
         buttons.grid(row=9, column=0, columnspan=3, sticky="e", pady=(12, 0))
-        ttk.Button(buttons, text="Добавить одну консоль", style="Secondary.TButton", command=append_quick_entry).pack(side=tk.LEFT)
-        ttk.Button(buttons, text="Отмена", style="Secondary.TButton", command=dialog.destroy).pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Button(buttons, text="Загрузить список", style="Primary.TButton", command=apply_manual_load).pack(side=tk.LEFT, padx=(8, 0))
+        SoftButton(buttons, text="Добавить одну консоль", style="Secondary.TButton", command=append_quick_entry).pack(side=tk.LEFT)
+        SoftButton(buttons, text="Отмена", style="Secondary.TButton", command=dialog.destroy).pack(side=tk.LEFT, padx=(8, 0))
+        SoftButton(buttons, text="Загрузить список", style="Primary.TButton", command=apply_manual_load).pack(side=tk.LEFT, padx=(8, 0))
         uuid_entry.focus_set()
         update_manual_preview()
 
@@ -1854,13 +3374,71 @@ class AppChecker(tk.Tk):
 
         selected = self._selected_or_loaded_targets()
         config = load_config()
-        self.set_busy(True, f"Открываю в Octo: 0/{len(selected)}")
+        self.set_busy(True, f"Открываю профиль: 0/{len(selected)}")
         threading.Thread(
             target=self._open_octo_worker,
             args=(selected, config),
             daemon=True,
         ).start()
         self.after(100, lambda: self._poll_queue(total=len(selected), done=0))
+
+    def start_open_from_results(self) -> None:
+        """Open selected/checked verification-result consoles in Octo or Dolphin."""
+        if self._is_busy:
+            return
+
+        panel = getattr(self, "result_panel", None)
+        if panel is None:
+            return
+
+        checked = panel.get_checked_items()
+        rows = checked or panel.get_selected_items()
+        if not rows:
+            messagebox.showinfo(
+                "Открыть профиль",
+                "Выделите или отметьте консоли в результатах проверки.",
+            )
+            return
+
+        targets = self._targets_from_result_rows(rows)
+        if not targets:
+            messagebox.showerror(
+                "Ошибка",
+                "Не удалось сопоставить выбранные результаты с загруженными консолями.",
+            )
+            return
+
+        config = load_config()
+        self.set_busy(True, f"Открываю профиль: 0/{len(targets)}")
+        threading.Thread(
+            target=self._open_octo_worker,
+            args=(targets, config),
+            daemon=True,
+        ).start()
+        self.after(100, lambda: self._poll_queue(total=len(targets), done=0))
+
+    def _targets_from_result_rows(self, rows: list[dict]) -> list[CheckTarget]:
+        by_id = {str(t.console_id): t for t in self._targets if t.console_id}
+        by_profile = {str(t.profile).casefold(): t for t in self._targets if t.profile}
+        found: list[CheckTarget] = []
+        seen: set[str] = set()
+        for row in rows:
+            target: CheckTarget | None = None
+            console_id = str(row.get("id") or row.get("console_id") or "").strip()
+            if console_id and console_id in by_id:
+                target = by_id[console_id]
+            else:
+                profile = str(row.get("profile") or "").strip()
+                if profile:
+                    target = by_profile.get(profile.casefold())
+            if target is None:
+                continue
+            key = str(target.console_id or target.profile)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(target)
+        return found
 
     def start_check_octo_api(self) -> None:
         if self._is_busy:
@@ -1871,12 +3449,13 @@ class AppChecker(tk.Tk):
         self.after(100, self._poll_queue)
 
     def _selected_or_loaded_targets(self) -> list[CheckTarget]:
-        checked = self.console_panel.get_checked_items()
+        panel = self.console_panel
+        checked = panel.get_checked_items()
         if checked:
             selected_console_ids = {str(item["id"]) for item in checked}
             return [t for t in self._targets if t.console_id in selected_console_ids]
 
-        selected = self.console_panel.get_selected_items()
+        selected = panel.get_selected_items()
         if selected:
             selected_console_ids = {str(item["id"]) for item in selected}
             return [target for target in self._targets if target.console_id in selected_console_ids]
@@ -1908,11 +3487,10 @@ class AppChecker(tk.Tk):
     def _open_octo_worker(self, targets: list[CheckTarget], config: Config) -> None:
         uuid_cache: dict[str, str] = {}
         for target in targets:
-            self._queue.put(("octo_start", (target.console_id, "Запуск", "Отправка запроса в Octo...")))
-            target.uuid = resolve_target_uuid(target, config)
-            if target.uuid == "—":
-                target.uuid = fetch_octo_uuid_by_profile(target.profile, config, uuid_cache)
-            ok, message = open_console_in_octo(target, config.octo_command_template, config.octo_local_api)
+            label = browser_label(getattr(target, "browser_type", BROWSER_OCTO) or detect_browser_type(profile=target.profile))
+            self._queue.put(("octo_start", (target.console_id, "Запуск", f"Отправка запроса в {label}...")))
+            resolve_target_profile_id(target, config, uuid_cache)
+            ok, message = open_console_in_browser(target, config)
             target.octo_status = message
             self._queue.put(("octo_result", (target.console_id, "Открыто" if ok else "Ошибка", message)))
         self._queue.put(("octo_done", None))
@@ -1940,19 +3518,79 @@ class AppChecker(tk.Tk):
                 self._fill_consoles(targets)
                 self.set_busy(False, "Готово")
                 self.quick_stat_label.configure(text=f"Загружено консолей: {len(targets)}")
+                self._last_crm_sync_at = datetime.now().strftime("%d.%m.%Y %H:%M")
+                self._update_crm_sidebar_status()
                 self._update_stat_cards()
+                if hasattr(self, "_automation_refresh_targets"):
+                    try:
+                        self._automation_refresh_targets()
+                    except Exception:
+                        pass
                 return
+
+            if event == "sync_done":
+                generation, targets = payload
+                self._sync_in_flight = False
+                if generation != self._sync_generation:
+                    continue
+                merged, stats = self._merge_crm_targets(list(targets or []))
+                self._targets = merged
+                self._fill_consoles(merged)
+                self._last_crm_sync_at = datetime.now().strftime("%d.%m.%Y %H:%M")
+                self._update_crm_sidebar_status()
+                self._update_stat_cards()
+                if hasattr(self, "_automation_refresh_targets"):
+                    try:
+                        self._automation_refresh_targets()
+                    except Exception:
+                        pass
+                summary = (
+                    f"CRM sync: +{stats['added']} · ~{stats['updated']} · "
+                    f"локальных {stats['kept']} · удалено {stats['removed']}"
+                )
+                self.status_label.configure(text=summary)
+                self.quick_stat_label.configure(text=f"Консолей: {len(merged)}")
+                try:
+                    from services.ui_prefs import load_ui_prefs
+
+                    if bool(load_ui_prefs().get("notify_crm_sync", True)):
+                        ToastNotification.show(self, summary, kind="success")
+                except Exception:
+                    pass
+                continue
+
+            if event == "sync_error":
+                generation, message = payload
+                self._sync_in_flight = False
+                if generation != self._sync_generation:
+                    continue
+                self._update_crm_sidebar_status(error=str(message))
+                self.status_label.configure(text="Ошибка фоновой синхронизации CRM")
+                try:
+                    from services.ui_prefs import load_ui_prefs
+
+                    if bool(load_ui_prefs().get("notify_crm_sync", True)):
+                        ToastNotification.show(self, f"CRM sync: {message}", kind="error")
+                except Exception:
+                    pass
+                continue
 
             if event == "statistics_done":
                 dataset = payload
                 self.set_busy(False, "Готово")
+                period = ""
+                try:
+                    period = str((dataset.dashboard or {}).get("period_label") or "")
+                except Exception:
+                    period = ""
                 source_text = (
-                    f"CRM синхронизирована: {dataset.synced_at}"
+                    f"CRM efficiency-dashboard · {period} · синхронизация: {dataset.synced_at}"
                     if dataset.source == "live"
-                    else f"CRM недоступна — показан локальный снимок от {dataset.synced_at}"
+                    else f"CRM недоступна — локальный снимок efficiency-dashboard от {dataset.synced_at}"
                 )
-                self.quick_stat_label.configure(text=f"Статистика: {len(dataset.records)} записей · {source_text}")
-                UploadStatisticsWindow(self, dataset.records, source_text=source_text)
+                cards = len((dataset.dashboard or {}).get("cards") or [])
+                self.quick_stat_label.configure(text=f"Эффективность: {cards} блоков · {source_text}")
+                self._show_statistics_dataset(dataset, source_text)
                 return
 
             if event == "check_result":
@@ -1999,9 +3637,32 @@ class AppChecker(tk.Tk):
             elif event == "automation_log":
                 self._append_automation_log(str(payload))
 
+            elif event == "automation_toast":
+                message, kind = payload if isinstance(payload, tuple) else (str(payload), "info")
+                try:
+                    ToastNotification.show(self._automation_window or self, str(message), kind=str(kind or "info"))
+                except Exception:
+                    self._automation_show_message("Профиль", str(message), kind="info" if kind == "success" else kind)
+
+            elif event == "automation_fill_ids":
+                developer_id, app_id, url = payload if isinstance(payload, tuple) else ("", "", "")
+                if self._automation_vars:
+                    if developer_id:
+                        self._automation_vars["developerId"].set(str(developer_id))
+                    if app_id:
+                        self._automation_vars["appId"].set(str(app_id))
+                    if url and not str(self._automation_vars.get("consoleUrl").get() if self._automation_vars.get("consoleUrl") else "").strip():
+                        self._automation_vars["consoleUrl"].set(str(url))
+
+            elif event == "automation_queue_progress":
+                index, total, profile = payload
+                self.set_busy(True, f"Автоматизация: {index}/{total} · {profile}")
+                self.status_label.configure(text=f"Автоматизация: {index}/{total} · {profile}")
+
             elif event == "automation_done":
                 ok, message, *rest = payload
                 stopped = rest[0] == "stopped" if rest else False
+                self._automation_force_stop_after = None
                 self._automation_running = False
                 self._automation_stop_requested = False
                 self._automation_process = None
@@ -2031,19 +3692,33 @@ class AppChecker(tk.Tk):
             if not target.uploaded_at:
                 if target.upload_status == "Ручной ввод" or str(target.console_id).startswith("manual-"):
                     target.uploaded_at = now_timestamp()
-        self.console_panel.set_data([
-            {
-                "id": t.console_id,
-                "profile": t.profile,
-                "uuid": t.uuid,
-                "upload_status": t.upload_status,
-                "octo": t.octo_status,
-                "uploaded_at": t.uploaded_at or "—",
-                "last_checked_at": t.last_checked_at or "—",
-                "url": t.url,
+        rows = targets_to_rows(targets)
+        sync_console_panels(self.console_panel, None, rows)
+        if hasattr(self, "_import_preview"):
+            self._import_preview.delete(*self._import_preview.get_children())
+            for row in rows[:80]:
+                self._import_preview.insert(
+                    "",
+                    tk.END,
+                    values=(row.get("browser") or "Octo", row["uuid"], row["upload_status"], "В списке", row["profile"]),
+                )
+            summary = getattr(self, "_last_import_summary", None) or {
+                "rows": len(rows),
+                "new": len(rows),
+                "updates": 0,
+                "duplicates": 0,
+                "errors": 0,
             }
-            for t in targets
-        ])
+            if hasattr(self, "_import_summary_label"):
+                self._import_summary_label.configure(
+                    text=(
+                        f"Строк: {summary.get('rows', len(rows))}\n"
+                        f"Новых: {summary.get('new', 0)}\n"
+                        f"Обновлений: {summary.get('updates', 0)}\n"
+                        f"Дубликатов: {summary.get('duplicates', 0)}\n"
+                        f"Ошибок: {summary.get('errors', 0)}"
+                    )
+                )
         self.input_text.delete("1.0", tk.END)
         self._console_item_by_id.clear()
 
@@ -2051,7 +3726,7 @@ class AppChecker(tk.Tk):
             parts = [part for part in (target.url, target.profile, target.uuid if target.uuid != "—" else "") if part]
             self.input_text.insert(tk.END, "\t".join(parts) + "\n")
 
-        self.console_count_label.configure(text=f"Консолей в списке: {len(targets)}")
+        self._refresh_consoles_bulk_label()
         self._update_stat_cards()
 
     def _update_octo_status(self, console_id: str, status: str, details: str) -> None:
@@ -2097,7 +3772,12 @@ class AppChecker(tk.Tk):
         app_text = "; ".join(f"{app.name} ({app.package_id})" for app in result.apps) or "—"
 
         self.result_panel.append_item({
+            "id": result.target.console_id,
             "profile": result.target.profile,
+            "browser": browser_label(
+                getattr(result.target, "browser_type", BROWSER_OCTO)
+                or detect_browser_type(profile=result.target.profile)
+            ),
             "status": result.status,
             "apps": app_text,
             "error": result.error or "—",
@@ -2105,7 +3785,9 @@ class AppChecker(tk.Tk):
             "checked_at": result.checked_at or result.target.last_checked_at or "—",
             "url": result.target.url,
         })
-        self.result_count_label.configure(text=f"Проверено: {len(self._last_results)} из {self._summary_total}")
+        self.result_count_label.configure(
+            text=f"· {len(self._last_results)} из {self._summary_total}"
+        )
         self._schedule_stat_cards_update()
         self.console_panel.patch_row(
             result.target.console_id,
@@ -2128,40 +3810,45 @@ class AppChecker(tk.Tk):
 
 
     def open_automation_window(self) -> None:
-        if self._automation_window is not None and self._automation_window.winfo_exists():
-            self._automation_window.lift()
-            self._automation_window.focus_force()
-            return
-
         from ui.automation_builder import build_automation_ui
 
+        host = self._automation_page_host or self._pages.get("automation")
+        if host is None:
+            return
+
         selected = self._selected_target_for_automation()
-        win = tk.Toplevel(self)
-        win.title("Google Play — Автоматизация")
-        win.configure(bg=StyleManager.BG_ROOT)
-        win.minsize(1200, 800)
-        win.resizable(True, True)
-        self._automation_window = win
-        win.protocol("WM_DELETE_WINDOW", lambda: self._close_automation_window())
+        already_built = self._automation_initialized and bool(host.winfo_children()) and bool(getattr(self, "_automation_vars", None))
 
-        maximize_toplevel(win)
-
-        console_url_value = selected.url if selected and selected.url else ""
-        parsed_ids = parse_play_console_url(console_url_value)
-
-        build_automation_ui(self, win, selected, parsed_ids)
-
-        default_template = Path("automation_config.json")
-        if default_template.exists():
+        if not already_built:
+            console_url_value = selected.url if selected and selected.url else ""
+            parsed_ids = parse_play_console_url(console_url_value)
+            build_automation_ui(self, host, selected, parsed_ids)
+            self._automation_initialized = True
             try:
-                self._automation_apply_config(json.loads(default_template.read_text(encoding="utf-8")), preserve_console=True)
-                self._automation_set_bool("dryRun", True)
+                from ui.clipboard import bind_widget_tree
+
+                bind_widget_tree(host)
             except Exception:
                 pass
+            default_template = Path("automation_config.json")
+            if default_template.exists():
+                try:
+                    self._automation_apply_config(json.loads(default_template.read_text(encoding="utf-8")), preserve_console=True)
+                    self._automation_set_bool("dryRun", True)
+                except Exception:
+                    pass
+        else:
+            # Fast path: reuse existing widgets, only refresh profile list / selection.
+            refresh = getattr(self, "_automation_refresh_targets", None)
+            apply = getattr(self, "_automation_apply_target", None)
+            if callable(refresh):
+                refresh(selected)
+            elif callable(apply) and selected is not None:
+                apply(selected)
+
+        self._activate_nav("automation")
 
     def _close_automation_window(self) -> None:
-        if self._automation_window is not None and self._automation_window.winfo_exists():
-            self._automation_window.destroy()
         self._automation_window = None
         self._automation_tabs = None
         self._automation_log_console = None
@@ -2176,47 +3863,189 @@ class AppChecker(tk.Tk):
     def _automation_update_run_buttons(self) -> None:
         running = self._automation_running
         if self._automation_start_button is not None and self._automation_start_button.winfo_exists():
-            self._automation_start_button.configure(state="disabled" if running else "normal")
+            queue_n = len(getattr(self, "_automation_queue", []) or [])
+            label = f"Запустить ({queue_n})" if queue_n > 1 else "Запустить"
+            self._automation_start_button.configure(state="disabled" if running else "normal", text=label)
         for button in self._automation_stop_buttons:
             if button.winfo_exists():
                 button.configure(state="normal" if running else "disabled")
+        self._automation_refresh_queue_label()
+
+    def _automation_refresh_queue_label(self) -> None:
+        label = getattr(self, "_automation_queue_label", None)
+        if label is None or not label.winfo_exists():
+            return
+        queue = getattr(self, "_automation_queue", []) or []
+        if not queue:
+            label.configure(text="Очередь пуста — отметьте профили слева или добавьте выбранные с Консолей")
+        else:
+            names = ", ".join(item.get("profile") or "?" for item in queue[:3])
+            extra = f" +{len(queue) - 3}" if len(queue) > 3 else ""
+            label.configure(text=f"Очередь: {len(queue)} · {names}{extra}")
+
+    @staticmethod
+    def _parse_console_ids(url: str) -> tuple[str, str]:
+        match = re.search(r"developers/(\d+)/app/(\d+)", url or "")
+        if match:
+            return match.group(1), match.group(2)
+        return "", ""
+
+    def _automation_job_from_target(self, target: CheckTarget) -> dict[str, str] | None:
+        """Build queue job. developerId/appId may be empty — filled later from open Console."""
+        uuid = target.uuid if target.uuid and target.uuid != "—" else ""
+        if not uuid:
+            return None
+        developer_id, app_id = self._parse_console_ids(target.url or "")
+        browser_type = detect_browser_type(
+            profile=target.profile,
+            profile_id=uuid,
+            explicit=getattr(target, "browser_type", "") or "",
+        )
+        return {
+            "console_id": str(target.console_id or ""),
+            "profile": str(target.profile or ""),
+            "uuid": uuid,
+            "url": str(target.url or ""),
+            "developerId": developer_id,
+            "appId": app_id,
+            "browser_type": browser_type,
+        }
+
+    def _automation_queue_job_key(self, job: dict[str, str]) -> str:
+        return str(job.get("console_id") or job.get("uuid") or job.get("profile") or "")
+
+    def _automation_queue_contains(self, key: str) -> bool:
+        key = str(key or "")
+        if not key:
+            return False
+        return any(self._automation_queue_job_key(item) == key for item in self._automation_queue)
+
+    def _automation_queue_toggle_target(self, target: CheckTarget) -> bool:
+        job = self._automation_job_from_target(target)
+        if job is None:
+            ToastNotification.show(self, f"Нет Profile ID у «{target.profile}»", kind="warning")
+            return False
+        key = self._automation_queue_job_key(job)
+        if self._automation_queue_contains(key):
+            self._automation_queue = [item for item in self._automation_queue if self._automation_queue_job_key(item) != key]
+        else:
+            self._automation_queue.append(job)
+        self._automation_update_run_buttons()
+        return True
+
+    def _automation_queue_add_checked(self) -> None:
+        added = 0
+        skipped = 0
+        panel = self.console_panel
+        checked = panel.get_checked_items() or panel.get_selected_items()
+        if not checked:
+            ToastNotification.show(self, "Отметьте консоли на вкладке «Консоли»", kind="warning")
+            return
+        ids = {str(item["id"]) for item in checked}
+        for target in self._targets:
+            if target.console_id not in ids:
+                continue
+            job = self._automation_job_from_target(target)
+            if job is None:
+                skipped += 1
+                continue
+            key = self._automation_queue_job_key(job)
+            if not self._automation_queue_contains(key):
+                self._automation_queue.append(job)
+                added += 1
+        self._automation_update_run_buttons()
+        if hasattr(self, "_automation_refresh_targets"):
+            try:
+                self._automation_refresh_targets()
+            except Exception:
+                pass
+        ToastNotification.show(
+            self,
+            f"В очередь: +{added}" + (f", без Profile ID: {skipped}" if skipped else ""),
+            kind="success" if added else "warning",
+        )
+
+    def _automation_queue_clear(self) -> None:
+        self._automation_queue = []
+        self._automation_update_run_buttons()
+        if hasattr(self, "_automation_refresh_targets"):
+            try:
+                self._automation_refresh_targets()
+            except Exception:
+                pass
 
     def _automation_stop_from_ui(self) -> None:
-        if not self._automation_running:
+        if not self._automation_running and not self._automation_stop_requested:
+            return
+        if self._automation_stop_requested:
+            # Second click — force unlock UI immediately.
+            self._append_automation_log("Принудительная остановка...\n")
+            self._automation_kill_process_tree(self._automation_process)
+            self._queue.put(("automation_done", (False, "Остановлено принудительно.", "stopped")))
             return
         self._automation_stop_requested = True
         self._append_automation_log("\n=== STOP ===\nОстановка автоматизации...\n")
-        process = self._automation_process
-        if process is not None and process.poll() is None:
-            self._automation_terminate_process(process)
+        self._automation_kill_process_tree(self._automation_process)
+        # If worker is stuck on a silent Playwright step, unlock UI shortly.
+        token = f"stop-{datetime.now().timestamp()}"
+        self._automation_force_stop_after = token
+        self.after(3500, lambda t=token: self._automation_force_stop_cleanup(t))
+
+    def _automation_force_stop_cleanup(self, token: str) -> None:
+        if self._automation_force_stop_after != token:
+            return
+        if not self._automation_running or not self._automation_stop_requested:
+            return
+        self._append_automation_log("Остановка зависла — сбрасываю состояние.\n")
+        self._automation_kill_process_tree(self._automation_process)
+        self._queue.put(("automation_done", (False, "Остановлено принудительно (таймаут).", "stopped")))
 
     @staticmethod
-    def _automation_terminate_process(process: subprocess.Popen) -> None:
-        if process.poll() is not None:
+    def _automation_kill_process_tree(process: subprocess.Popen | None) -> None:
+        if process is None:
             return
+        pid = getattr(process, "pid", None)
         try:
-            if sys.platform == "win32":
+            if process.poll() is not None:
+                return
+        except Exception:
+            pass
+        try:
+            if sys.platform == "win32" and pid:
                 subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
                     capture_output=True,
                     check=False,
+                    timeout=8,
                 )
             else:
                 process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+        except Exception:
+            pass
+        try:
+            if process.stdout is not None:
+                process.stdout.close()
+        except Exception:
+            pass
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait(timeout=2)
         except Exception:
             pass
 
+    def _automation_terminate_process(self, process: subprocess.Popen) -> None:
+        self._automation_kill_process_tree(process)
+
     def _selected_target_for_automation(self) -> CheckTarget | None:
-        checked = self.console_panel.get_checked_items()
+        panel = self.console_panel
+        checked = panel.get_checked_items()
         if checked:
             console_id = str(checked[0]["id"])
             return next((target for target in self._targets if target.console_id == console_id), None)
-
-        selected = self.console_panel.get_selected_items()
+        selected = panel.get_selected_items()
         if len(selected) == 1:
             console_id = str(selected[0]["id"])
             return next((target for target in self._targets if target.console_id == console_id), None)
@@ -2229,6 +4058,90 @@ class AppChecker(tk.Tk):
             return
         if not open_external_url(value):
             messagebox.showerror("URL", "Не удалось открыть ссылку в браузере.", parent=self._dialog_parent())
+
+    def _automation_open_profile_now(self) -> None:
+        """Open Octo/Dolphin profile for manual Google login, then attach later."""
+        if self._is_busy or self._automation_running:
+            self._automation_show_message(
+                "Профиль",
+                "Сейчас идёт другая операция. Дождитесь окончания.",
+                kind="warning",
+            )
+            return
+        if not self._automation_vars:
+            self._automation_show_message("Профиль", "Сначала откройте вкладку автоматизации.")
+            return
+
+        profile_id = str(self._automation_vars.get("uuid").get() if self._automation_vars.get("uuid") else "").strip()
+        profile_name = str(self._automation_vars.get("profile").get() if self._automation_vars.get("profile") else "").strip()
+        console_url = str(self._automation_vars.get("consoleUrl").get() if self._automation_vars.get("consoleUrl") else "").strip()
+        if not profile_id:
+            selected = self._selected_target_for_automation()
+            if selected is not None and selected.uuid and selected.uuid != "—":
+                profile_id = selected.uuid
+                profile_name = profile_name or selected.profile
+                console_url = console_url or (selected.url or "")
+                self._automation_vars["uuid"].set(profile_id)
+                if profile_name:
+                    self._automation_vars["profile"].set(profile_name)
+                if console_url:
+                    self._automation_vars["consoleUrl"].set(console_url)
+        if not profile_id:
+            self._automation_show_message(
+                "Профиль",
+                "Выберите профиль слева или укажите Profile ID (Octo UUID / Dolphin ID).\n"
+                "developerId и appId сейчас не нужны — их подтянем из Console после входа.",
+                kind="warning",
+            )
+            return
+
+        browser_type = detect_browser_type(
+            profile=profile_name,
+            profile_id=profile_id,
+            explicit="",
+        )
+        if browser_type == BROWSER_DOLPHIN:
+            saved_id, _ = read_dolphin_cdp_env()
+            if saved_id and saved_id != profile_id:
+                clear_dolphin_cdp_env()
+                self._append_automation_log(
+                    f"Смена профиля: сбрасываю CDP ({saved_id} → {profile_id}), открываю нужный.\n"
+                )
+        target = CheckTarget(
+            profile=profile_name or profile_id,
+            console_id=f"automation-{profile_id}",
+            url=console_url,
+            uuid=profile_id,
+            browser_type=browser_type,
+        )
+
+        def worker() -> None:
+            try:
+                config = load_config()
+                resolve_target_profile_id(target, config, {})
+                ok, message = open_console_in_browser(target, config, force_start=True)
+                self._queue.put(
+                    (
+                        "automation_log",
+                        f"\n=== Открытие профиля ({browser_label(browser_type)}) ===\n"
+                        f"Profile ID: {target.uuid}\n{message}\n",
+                    )
+                )
+                if ok:
+                    hint = (
+                        f"{message}\n"
+                        "Войдите в Google, откройте приложение в Play Console — потом «2. Заполнить»."
+                    )
+                    self._queue.put(("automation_toast", (hint, "success")))
+                else:
+                    self._queue.put(("automation_toast", (message, "error")))
+            except Exception as error:
+                self._queue.put(("automation_toast", (str(error), "error")))
+                self._queue.put(("automation_log", f"\nОшибка открытия профиля: {error}\n"))
+
+        self._append_automation_log(f"\nОткрываю профиль {profile_name or profile_id}...\n")
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self._poll_queue)
 
     def _automation_parse_console_url(self) -> None:
         value = self._automation_vars.get("consoleUrl").get().strip()
@@ -2380,11 +4293,629 @@ class AppChecker(tk.Tk):
             },
         }
 
-    def _automation_write_config(self) -> Path:
-        config = self._automation_config_from_ui()
+    def _automation_write_config(self, config: dict | None = None) -> Path:
+        payload = config if config is not None else self._automation_config_from_ui()
         path = Path("automation_config.json")
-        path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return path
+
+    def _automation_resolve_npm(self) -> str | None:
+        npm_executable = shutil.which("npm.cmd") or shutil.which("npm")
+        if not npm_executable:
+            candidate = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "npm.cmd"
+            if candidate.exists():
+                npm_executable = str(candidate)
+        return npm_executable
+
+    def _automation_jobs_for_start(self) -> list[dict[str, str]]:
+        queue_jobs = list(getattr(self, "_automation_queue", []) or [])
+        if queue_jobs:
+            return queue_jobs
+        v = self._automation_vars
+        profile = v["profile"].get().strip()
+        profile_id = v["uuid"].get().strip()
+        if not profile_id and not profile:
+            return []
+        url = v["consoleUrl"].get().strip()
+        developer_id = v["developerId"].get().strip()
+        app_id = v["appId"].get().strip()
+        if (not developer_id or not app_id) and url:
+            parsed_dev, parsed_app = self._parse_console_ids(url)
+            developer_id = developer_id or parsed_dev
+            app_id = app_id or parsed_app
+        browser_type = detect_browser_type(profile=profile, profile_id=profile_id)
+        return [
+            {
+                "console_id": "",
+                "profile": profile,
+                "uuid": profile_id,
+                "url": url,
+                "developerId": developer_id,
+                "appId": app_id,
+                "browser_type": browser_type,
+            }
+        ]
+
+    def _automation_extract_ids_via_cdp(self, job: dict[str, str], npm_executable: str) -> tuple[str, str, str]:
+        """Return (developerId, appId, error). Reads IDs from open Play Console tab."""
+        profile_id = str(job.get("uuid") or "").strip()
+        browser_type = detect_browser_type(
+            profile=str(job.get("profile") or ""),
+            profile_id=profile_id,
+            explicit=str(job.get("browser_type") or ""),
+        )
+        config = self._automation_config_from_ui(dry_run=True)
+        config["uuid"] = profile_id
+        config["profile"] = str(job.get("profile") or "")
+        config["browserProvider"] = browser_type
+        config["developerId"] = str(job.get("developerId") or config.get("developerId") or "0")
+        config["appId"] = str(job.get("appId") or config.get("appId") or "0")
+        config_path = self._automation_write_config(config)
+        npm_command = f'"{npm_executable}"'
+        command = f'{npm_command} run extract-ids -- --config={config_path.name}'
+        env = os.environ.copy()
+        env.update(self._automation_runner_env(browser_type, profile_id))
+        output_chunks: list[str] = []
+        line_q: queue.Queue[str | None] = queue.Queue()
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=Path.cwd(),
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                bufsize=1,
+                **(
+                    {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+                    if sys.platform == "win32"
+                    else {}
+                ),
+            )
+            self._automation_process = process
+            assert process.stdout is not None
+
+            def _reader() -> None:
+                try:
+                    for line in process.stdout:
+                        line_q.put(line)
+                except Exception:
+                    pass
+                finally:
+                    line_q.put(None)
+
+            threading.Thread(target=_reader, daemon=True).start()
+            while True:
+                if self._automation_stop_requested:
+                    self._automation_kill_process_tree(process)
+                    self._automation_process = None
+                    return "", "", "stopped"
+                try:
+                    line = line_q.get(timeout=0.25)
+                except queue.Empty:
+                    if process.poll() is not None:
+                        while True:
+                            try:
+                                leftover = line_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            if leftover is None:
+                                break
+                            output_chunks.append(leftover)
+                        break
+                    continue
+                if line is None:
+                    break
+                output_chunks.append(line)
+            self._automation_process = None
+        except Exception as error:
+            self._automation_process = None
+            return "", "", str(error)
+        output = "".join(output_chunks)
+        payload = None
+        for line in reversed(output.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    payload = json.loads(line)
+                    break
+                except json.JSONDecodeError:
+                    continue
+        if not isinstance(payload, dict):
+            return "", "", "Не удалось прочитать ответ extract-ids"
+        if not payload.get("ok"):
+            return "", "", str(payload.get("error") or "ID не найдены в открытом профиле")
+        return str(payload.get("developerId") or ""), str(payload.get("appId") or ""), ""
+
+    def _automation_start_from_ui(self) -> None:
+        try:
+            if self._automation_running:
+                self._automation_show_message(
+                    "Автоматизация",
+                    "Запуск уже выполняется. Дождитесь окончания или посмотрите вкладку «Логи».",
+                    kind="warning",
+                )
+                return
+            if not self._automation_vars:
+                self._automation_show_message(
+                    "Автоматизация",
+                    "Окно автоматизации не готово. Закройте и откройте его заново из главного окна.",
+                )
+                return
+
+            jobs = self._automation_jobs_for_start()
+            if not jobs:
+                self._automation_show_message(
+                    "Автоматизация",
+                    "Выберите профиль слева или укажите Profile ID.\n\n"
+                    "developerId/appId можно не знать заранее — откройте профиль, зайдите в приложение "
+                    "в Play Console, и программа подтянет ID сама.",
+                    kind="warning",
+                )
+                return
+
+            npm_executable = self._automation_resolve_npm()
+            if not npm_executable:
+                self._automation_show_message(
+                    "Автоматизация",
+                    "Node.js/npm не найден. Установите Node.js LTS и перезапустите программу.",
+                )
+                return
+
+            v = self._automation_vars
+            missing_files: list[str] = []
+            if bool(v["sectionStoreListing"].get()):
+                for key in ("iconPath", "featureGraphicPath"):
+                    value = v[key].get().strip()
+                    if value and not Path(value).is_file():
+                        missing_files.append(value)
+                for key in ("phoneScreenshots", "sevenInchScreenshots", "tenInchScreenshots"):
+                    missing_files.extend(path for path in self._split_paths(v[key].get()) if not Path(path).is_file())
+            if bool(v["sectionReleaseUpload"].get()):
+                aab_path = v["aabPath"].get().strip()
+                if not aab_path or not Path(aab_path).is_file():
+                    missing_files.append(aab_path or "AAB-файл не выбран")
+            if missing_files:
+                self._automation_show_message(
+                    "Файлы не найдены",
+                    "Исправьте пути перед запуском:\n\n" + "\n".join(missing_files[:12]),
+                )
+                return
+            if bool(v["sectionDataSafety"].get()) and bool(v["collectsData"].get()) and not bool(v["dataSafetySkip"].get()):
+                self._automation_show_message(
+                    "Data Safety",
+                    "Для приложения, которое собирает или передаёт данные, нужен точный список типов данных и целей. "
+                    "Автоматическое угадывание отключено. Заполните этот раздел вручную или включите «Пропустить Data Safety».",
+                )
+                return
+            if bool(v["sectionStoreListing"].get()):
+                short_desc = v["shortDescription"].get().strip()
+                app_name = v["appName"].get().strip()
+                full_widget = getattr(self, "_automation_full_description", None)
+                if full_widget is not None:
+                    full_desc = full_widget.get("1.0", "end").strip()
+                else:
+                    full_desc = ""
+                listing_errors: list[str] = []
+                if not app_name or len(app_name) > 30:
+                    listing_errors.append(f"Название приложения: нужно 1–30 символов (сейчас {len(app_name)})")
+                if not short_desc or len(short_desc) > 80:
+                    listing_errors.append(f"Краткое описание: нужно 1–80 символов (сейчас {len(short_desc)})")
+                if not full_desc or len(full_desc) > 4000:
+                    listing_errors.append(f"Полное описание: нужно 1–4000 символов (сейчас {len(full_desc)})")
+                if listing_errors:
+                    self._automation_show_message(
+                        "Store listing",
+                        "Исправьте поля перед запуском:\n\n" + "\n".join(listing_errors),
+                        kind="warning",
+                    )
+                    return
+
+            dry_run = bool(v["dryRun"].get())
+            start_octo = bool(v["startOcto"].get())
+            missing_uuid = [job.get("profile") or "?" for job in jobs if not job.get("uuid")]
+            if missing_uuid:
+                self._automation_show_message(
+                    "Автоматизация",
+                    "Нет Profile ID (Octo UUID / Dolphin ID):\n\n" + "\n".join(missing_uuid[:12]),
+                )
+                return
+            confirm_submit = ""
+            if not dry_run:
+                queue_hint = f"\n\nПрофилей в очереди: {len(jobs)}" if len(jobs) > 1 else ""
+                if not messagebox.askyesno(
+                    "Реальный запуск",
+                    "Dry-run выключен. Бот будет сохранять изменения в Google Play Console. Запустить?"
+                    + queue_hint,
+                    parent=self._dialog_parent(),
+                ):
+                    return
+                if bool(v["releaseSubmit"].get()):
+                    if not messagebox.askyesno(
+                        "Отправка на проверку",
+                        "После заполнения бот попытается отправить изменения на проверку Google. Подтвердить этот отдельный шаг?",
+                        parent=self._dialog_parent(),
+                    ):
+                        return
+                    confirm_submit = " --confirm-submit=true"
+
+            base_config = self._automation_config_from_ui(dry_run=dry_run)
+            if self._automation_tabs is not None and self._automation_tabs.notebook.winfo_exists():
+                self._automation_tabs.select_by_index(4)
+            self._append_automation_log(f"\n=== START QUEUE ({len(jobs)}) ===\n")
+            self._automation_running = True
+            self._automation_stop_requested = False
+            self._automation_update_run_buttons()
+            self.set_busy(True, f"Автоматизация: 0/{len(jobs)}")
+            threading.Thread(
+                target=self._automation_queue_worker,
+                args=(jobs, base_config, npm_executable, start_octo, confirm_submit),
+                daemon=True,
+            ).start()
+            self.after(100, self._poll_queue)
+        except Exception as error:
+            self._automation_running = False
+            self._automation_stop_requested = False
+            self._automation_update_run_buttons()
+            self.set_busy(False, "Ошибка запуска автоматизации")
+            self._automation_show_message("Автоматизация", f"Не удалось запустить:\n\n{error}")
+
+    @staticmethod
+    def _automation_runner_env(browser_type: str, profile_id: str) -> dict[str, str]:
+        """Per-job env so Octo/Dolphin never share leftover CDP across consoles."""
+        provider = normalize_browser_type(browser_type)
+        profile_id = str(profile_id or "").strip()
+        if provider == BROWSER_DOLPHIN:
+            saved_id, endpoint = read_dolphin_cdp_env()
+            # Only pass CDP when .env FILE binds it to THIS profile. Never inherit a
+            # stale DOLPHIN_CDP_URL from the parent process for another console.
+            trusted_cdp = ""
+            if saved_id == profile_id and endpoint and dolphin_cdp_alive(endpoint):
+                trusted_cdp = endpoint
+            return {
+                "BROWSER_PROVIDER": BROWSER_DOLPHIN,
+                "DOLPHIN_PROFILE_ID": profile_id,
+                "DOLPHIN_CDP_URL": trusted_cdp,
+                "OCTO_CDP_URL": "",
+                "OCTO_PROFILE_UUID": "",
+            }
+        return {
+            "BROWSER_PROVIDER": BROWSER_OCTO,
+            "OCTO_PROFILE_UUID": profile_id,
+            "DOLPHIN_CDP_URL": "",
+            "DOLPHIN_PROFILE_ID": "",
+            "OCTO_CDP_URL": "",
+        }
+
+    def _automation_run_commands(self, commands: list) -> tuple[bool, str]:
+        for item in commands:
+            if self._automation_stop_requested:
+                return False, "stopped"
+            if isinstance(item, dict):
+                command = str(item.get("command") or "")
+                extra_env = dict(item.get("env") or {})
+            else:
+                command = str(item)
+                extra_env = {}
+            # Не светим JWT/токены в журнале.
+            safe_command = re.sub(
+                r'(DOLPHIN_API_TOKEN|OCTO_API_TOKEN|--token=)("[^"]*"|[^\s&"]+)',
+                lambda m: f'{m.group(1)}***',
+                command,
+                flags=re.IGNORECASE,
+            )
+            if extra_env:
+                hidden = ", ".join(f"{key}=***" for key in extra_env)
+                safe_command = f"{safe_command}  [{hidden}]"
+            self._queue.put(("automation_log", f"\n> {safe_command}\n"))
+            env = os.environ.copy()
+            env.update({str(k): str(v) for k, v in extra_env.items() if v is not None})
+            popen_kwargs: dict = {
+                "args": command,
+                "cwd": Path.cwd(),
+                "shell": True,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "env": env,
+                "bufsize": 1,
+            }
+            if sys.platform == "win32":
+                # Own process group so taskkill /T can wipe npm → node tree.
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            process = subprocess.Popen(**popen_kwargs)
+            self._automation_process = process
+            assert process.stdout is not None
+
+            # Read stdout in a side thread — main loop can poll Stop every 250ms
+            # even when Playwright prints nothing for a long time.
+            line_q: queue.Queue[str | None] = queue.Queue()
+
+            def _reader() -> None:
+                try:
+                    for line in process.stdout:
+                        line_q.put(line)
+                except Exception:
+                    pass
+                finally:
+                    line_q.put(None)
+
+            threading.Thread(target=_reader, daemon=True).start()
+            while True:
+                if self._automation_stop_requested:
+                    self._automation_kill_process_tree(process)
+                    self._automation_process = None
+                    return False, "stopped"
+                try:
+                    line = line_q.get(timeout=0.25)
+                except queue.Empty:
+                    if process.poll() is not None:
+                        # Process ended — drain leftover lines.
+                        while True:
+                            try:
+                                leftover = line_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            if leftover is None:
+                                break
+                            self._queue.put(("automation_log", leftover))
+                        break
+                    continue
+                if line is None:
+                    break
+                self._queue.put(("automation_log", line))
+
+            if self._automation_stop_requested:
+                self._automation_kill_process_tree(process)
+                self._automation_process = None
+                return False, "stopped"
+            code = process.poll()
+            if code is None:
+                try:
+                    code = process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._automation_kill_process_tree(process)
+                    code = process.poll() if process.poll() is not None else 1
+            self._automation_process = None
+            if code != 0:
+                return False, f"Команда завершилась с кодом {code}: {safe_command}"
+        return True, "ok"
+
+    def _automation_queue_worker(
+        self,
+        jobs: list[dict[str, str]],
+        base_config: dict,
+        npm_executable: str,
+        start_octo: bool,
+        confirm_submit: str,
+    ) -> None:
+        npm_command = f'"{npm_executable}"'
+        total = len(jobs)
+        ok_count = 0
+        fail_count = 0
+        try:
+            for index, job in enumerate(jobs, 1):
+                if self._automation_stop_requested:
+                    break
+                profile = job.get("profile") or f"#{index}"
+                self._queue.put(("automation_log", f"\n=== QUEUE {index}/{total}: {profile} ===\n"))
+                self._queue.put(("automation_queue_progress", (index, total, profile)))
+                config = dict(base_config)
+                config["uuid"] = job.get("uuid") or ""
+                config["profile"] = job.get("profile") or ""
+                config["developerId"] = job.get("developerId") or ""
+                config["appId"] = job.get("appId") or ""
+                profile_id = str(job.get("uuid") or "").strip()
+                browser_type = detect_browser_type(
+                    profile=str(job.get("profile") or ""),
+                    profile_id=profile_id,
+                    explicit=str(job.get("browser_type") or job.get("browser") or ""),
+                )
+                config["browserProvider"] = browser_type
+                self._queue.put(("automation_log", f"Браузер: {browser_label(browser_type)} · Profile ID: {profile_id or '—'}\n"))
+                commands: list = []
+                force_restart = bool(start_octo)
+                # ALWAYS prepare CDP for the selected provider before run/dry-run.
+                # Checkbox means "force restart", not "maybe skip browser entirely".
+                if browser_type == BROWSER_DOLPHIN:
+                    saved_id, _saved_endpoint = read_dolphin_cdp_env()
+                    if saved_id and saved_id != profile_id:
+                        clear_dolphin_cdp_env()
+                        self._queue.put(
+                            (
+                                "automation_log",
+                                f"Смена профиля Dolphin: был {saved_id} → нужен {profile_id}. Старый CDP сброшен.\n",
+                            )
+                        )
+                    ok_attach, attach_detail = ensure_dolphin_attach_ready(profile_id)
+                    if ok_attach and not force_restart:
+                        self._queue.put(
+                            (
+                                "automation_log",
+                                f"Dolphin уже открыт с CDP именно для {profile_id}: {attach_detail}\n",
+                            )
+                        )
+                    else:
+                        try:
+                            site = load_config()
+                            dolphin_api = site.dolphin_local_api or "http://127.0.0.1:3001/v1.0"
+                            dolphin_token = site.dolphin_api_token or ""
+                        except Exception:
+                            dolphin_api = "http://127.0.0.1:3001/v1.0"
+                            dolphin_token = ""
+                        restart_flag = "true" if force_restart else "false"
+                        self._queue.put(
+                            (
+                                "automation_log",
+                                (
+                                    f"Принудительный перезапуск Dolphin профиля {profile_id}...\n"
+                                    if force_restart
+                                    else (
+                                        f"Готовлю CDP для Dolphin профиля {profile_id} "
+                                        "(чужой CDP не используем; при need — stop+start этого профиля)...\n"
+                                    )
+                                ),
+                            )
+                        )
+                        commands.append(
+                            {
+                                "command": (
+                                    f'{npm_command} run dolphin-start -- '
+                                    f'--id={profile_id} --local-api={dolphin_api} --auto-restart={restart_flag}'
+                                ),
+                                "env": {
+                                    "BROWSER_PROVIDER": BROWSER_DOLPHIN,
+                                    "DOLPHIN_PROFILE_ID": profile_id,
+                                    # Never pass a previous console's CDP into start.
+                                    "DOLPHIN_CDP_URL": "",
+                                    **({"DOLPHIN_API_TOKEN": dolphin_token} if dolphin_token else {}),
+                                },
+                            }
+                        )
+                else:
+                    self._queue.put(("automation_log", "Готовлю Octo профиль / CDP...\n"))
+                    commands.append(
+                        {
+                            "command": f'{npm_command} run octo-start -- --uuid={profile_id}',
+                            "env": {
+                                "BROWSER_PROVIDER": BROWSER_OCTO,
+                                "OCTO_PROFILE_UUID": profile_id,
+                                # Isolate from any previous Dolphin session in .env
+                                "DOLPHIN_CDP_URL": "",
+                                "DOLPHIN_PROFILE_ID": "",
+                            },
+                        }
+                    )
+
+                # Prepare browser/CDP first (needed both for ID extraction and fill).
+                if commands:
+                    ok_prep, prep_detail = self._automation_run_commands(commands)
+                    if not ok_prep:
+                        fail_count += 1
+                        self._queue.put(("automation_log", f"\n✗ Не удалось подготовить профиль: {profile}\n{prep_detail}\n"))
+                        continue
+                    commands = []
+
+                # developerId/appId optional up front — pull from open Play Console tab.
+                if not str(config.get("developerId") or "").strip() or not str(config.get("appId") or "").strip():
+                    self._queue.put(
+                        (
+                            "automation_log",
+                            "developerId/appId пустые — читаю из открытой вкладки Play Console...\n",
+                        )
+                    )
+                    developer_id, app_id, extract_error = self._automation_extract_ids_via_cdp(job, npm_executable)
+                    if extract_error == "stopped" or self._automation_stop_requested:
+                        break
+                    if not developer_id or not app_id:
+                        fail_count += 1
+                        self._queue.put(
+                            (
+                                "automation_log",
+                                "\n✗ Нет developerId/appId.\n"
+                                "1) Откройте профиль\n"
+                                "2) В браузере зайдите в нужное приложение Play Console\n"
+                                "3) Нажмите «Заполнить» снова\n"
+                                f"Детали: {extract_error}\n",
+                            )
+                        )
+                        continue
+                    config["developerId"] = developer_id
+                    config["appId"] = app_id
+                    job["developerId"] = developer_id
+                    job["appId"] = app_id
+                    if self._automation_vars:
+                        self._queue.put(("automation_fill_ids", (developer_id, app_id, job.get("url") or "")))
+                    self._queue.put(
+                        (
+                            "automation_log",
+                            f"ID из Console: developerId={developer_id} · appId={app_id}\n",
+                        )
+                    )
+
+                config_path = self._automation_write_config(config)
+                # Isolated env for the Playwright runner — provider locked to this job.
+                run_env = self._automation_runner_env(browser_type, profile_id)
+                if bool(config.get("dryRun")):
+                    commands.append(
+                        {
+                            "command": f'{npm_command} run dry-run -- --config={config_path.name}',
+                            "env": run_env,
+                        }
+                    )
+                else:
+                    commands.append(
+                        {
+                            "command": f'{npm_command} run run -- --config={config_path.name}{confirm_submit}',
+                            "env": run_env,
+                        }
+                    )
+                ok, detail = self._automation_run_commands(commands)
+                if detail == "stopped":
+                    break
+                if ok:
+                    ok_count += 1
+                    self._queue.put(("automation_log", f"\n✓ Готово: {profile}\n"))
+                else:
+                    fail_count += 1
+                    self._queue.put(("automation_log", f"\n✗ Ошибка: {profile}\n{detail}\n"))
+            if self._automation_stop_requested:
+                self._queue.put(("automation_done", (False, "Очередь остановлена пользователем.", "stopped")))
+            elif fail_count and ok_count:
+                self._queue.put(
+                    (
+                        "automation_done",
+                        (False, f"Очередь завершена с ошибками: успешно {ok_count}, ошибок {fail_count} из {total}."),
+                    )
+                )
+            elif fail_count:
+                self._queue.put(("automation_done", (False, f"Очередь завершилась с ошибками: {fail_count}/{total}.")))
+            else:
+                self._queue.put(
+                    (
+                        "automation_done",
+                        (True, f"Очередь готова: {ok_count}/{total}. Проверь логи и скриншоты в папке logs."),
+                    )
+                )
+        except Exception as error:
+            if self._automation_stop_requested:
+                self._queue.put(("automation_done", (False, "Очередь остановлена пользователем.", "stopped")))
+            else:
+                self._queue.put(("automation_done", (False, str(error))))
+        finally:
+            self._automation_process = None
+
+    def _automation_worker(self, commands: list[str]) -> None:
+        # Kept for compatibility; queue worker is the primary path.
+        try:
+            ok, detail = self._automation_run_commands(commands)
+            if detail == "stopped" or self._automation_stop_requested:
+                self._queue.put(("automation_done", (False, "Автоматизация остановлена пользователем.", "stopped")))
+            elif ok:
+                self._queue.put(("automation_done", (True, "Готово. Проверь логи и скриншоты в папке logs.")))
+            else:
+                self._queue.put(("automation_done", (False, detail)))
+        except Exception as error:
+            if self._automation_stop_requested:
+                self._queue.put(("automation_done", (False, "Автоматизация остановлена пользователем.", "stopped")))
+            else:
+                self._queue.put(("automation_done", (False, str(error))))
+        finally:
+            self._automation_process = None
+
+    def _append_automation_log(self, text: str) -> None:
+        if self._automation_log_console is not None and self._automation_log_console.winfo_exists():
+            self._automation_log_console.append(text)
+        elif self._automation_log_text is not None and self._automation_log_text.winfo_exists():
+            self._automation_log_text.insert(tk.END, text)
+            self._automation_log_text.see(tk.END)
+        else:
+            print(text, end="")
 
     def _automation_save_template(self) -> None:
         Path("templates").mkdir(exist_ok=True)
@@ -2526,175 +5057,6 @@ class AppChecker(tk.Tk):
         self._automation_set_bool("dryRun", True)
         messagebox.showinfo("Шаблон", f"Шаблон загружен:\n{Path(file).name}", parent=self._dialog_parent())
 
-    def _automation_start_from_ui(self) -> None:
-        try:
-            if self._automation_running:
-                self._automation_show_message(
-                    "Автоматизация",
-                    "Запуск уже выполняется. Дождитесь окончания или посмотрите вкладку «Логи».",
-                    kind="warning",
-                )
-                return
-            if not self._automation_vars:
-                self._automation_show_message(
-                    "Автоматизация",
-                    "Окно автоматизации не готово. Закройте и откройте его заново из главного окна.",
-                )
-                return
-
-            v = self._automation_vars
-            developer_id = v["developerId"].get().strip()
-            app_id = v["appId"].get().strip()
-            if not developer_id or not app_id:
-                self._automation_show_message(
-                    "Автоматизация",
-                    "Заполни developerId и appId.\n\n"
-                    "Вставь ссылку Play Console на вкладке «Подключение» и нажми «Извлечь ID».",
-                )
-                return
-
-            npm_executable = shutil.which("npm.cmd") or shutil.which("npm")
-            if not npm_executable:
-                candidate = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "npm.cmd"
-                if candidate.exists():
-                    npm_executable = str(candidate)
-            if not npm_executable:
-                self._automation_show_message(
-                    "Автоматизация",
-                    "Node.js/npm не найден. Установите Node.js LTS и перезапустите программу.",
-                )
-                return
-
-            missing_files: list[str] = []
-            if bool(v["sectionStoreListing"].get()):
-                for key in ("iconPath", "featureGraphicPath"):
-                    value = v[key].get().strip()
-                    if value and not Path(value).is_file():
-                        missing_files.append(value)
-                for key in ("phoneScreenshots", "sevenInchScreenshots", "tenInchScreenshots"):
-                    missing_files.extend(path for path in self._split_paths(v[key].get()) if not Path(path).is_file())
-            if bool(v["sectionReleaseUpload"].get()):
-                aab_path = v["aabPath"].get().strip()
-                if not aab_path or not Path(aab_path).is_file():
-                    missing_files.append(aab_path or "AAB-файл не выбран")
-            if missing_files:
-                self._automation_show_message(
-                    "Файлы не найдены",
-                    "Исправьте пути перед запуском:\n\n" + "\n".join(missing_files[:12]),
-                )
-                return
-            if bool(v["sectionDataSafety"].get()) and bool(v["collectsData"].get()) and not bool(v["dataSafetySkip"].get()):
-                self._automation_show_message(
-                    "Data Safety",
-                    "Для приложения, которое собирает или передаёт данные, нужен точный список типов данных и целей. "
-                    "Автоматическое угадывание отключено. Заполните этот раздел вручную или включите «Пропустить Data Safety».",
-                )
-                return
-
-            config_path = self._automation_write_config()
-            uuid = v["uuid"].get().strip()
-            commands = []
-            npm_command = f'"{npm_executable}"'
-            if bool(v["startOcto"].get()):
-                if not uuid:
-                    self._automation_show_message("Автоматизация", "Нет Octo UUID для запуска профиля")
-                    return
-                commands.append(f'{npm_command} run octo-start -- --uuid={uuid}')
-            if bool(v["dryRun"].get()):
-                commands.append(f'{npm_command} run dry-run -- --config={config_path.name}')
-            else:
-                if not messagebox.askyesno(
-                    "Реальный запуск",
-                    "Dry-run выключен. Бот будет сохранять изменения в Google Play Console. Запустить?",
-                    parent=self._dialog_parent(),
-                ):
-                    return
-                confirm_submit = ""
-                if bool(v["releaseSubmit"].get()):
-                    if not messagebox.askyesno(
-                        "Отправка на проверку",
-                        "После заполнения бот попытается отправить изменения на проверку Google. Подтвердить этот отдельный шаг?",
-                        parent=self._dialog_parent(),
-                    ):
-                        return
-                    confirm_submit = " --confirm-submit=true"
-                commands.append(f'{npm_command} run run -- --config={config_path.name}{confirm_submit}')
-            if not commands:
-                self._automation_show_message("Автоматизация", "Не удалось собрать команды запуска.")
-                return
-
-            if self._automation_tabs is not None and self._automation_tabs.notebook.winfo_exists():
-                self._automation_tabs.select_by_index(4)
-            self._append_automation_log("\n=== START ===\n")
-            self._automation_running = True
-            self._automation_stop_requested = False
-            self._automation_update_run_buttons()
-            self.set_busy(True, "Автоматизация выполняется...")
-            threading.Thread(target=self._automation_worker, args=(commands,), daemon=True).start()
-            self.after(100, self._poll_queue)
-        except Exception as error:
-            self._automation_running = False
-            self._automation_stop_requested = False
-            self._automation_update_run_buttons()
-            self.set_busy(False, "Ошибка запуска автоматизации")
-            self._automation_show_message("Автоматизация", f"Не удалось запустить:\n\n{error}")
-
-    def _automation_worker(self, commands: list[str]) -> None:
-        try:
-            for command in commands:
-                if self._automation_stop_requested:
-                    break
-                self._queue.put(("automation_log", f"\n> {command}\n"))
-                process = subprocess.Popen(
-                    command,
-                    cwd=Path.cwd(),
-                    shell=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                self._automation_process = process
-                assert process.stdout is not None
-                for line in process.stdout:
-                    if self._automation_stop_requested:
-                        self._automation_terminate_process(process)
-                        break
-                    self._queue.put(("automation_log", line))
-                if self._automation_stop_requested:
-                    self._automation_terminate_process(process)
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        pass
-                    break
-                code = process.wait()
-                self._automation_process = None
-                if code != 0:
-                    self._queue.put(("automation_done", (False, f"Команда завершилась с кодом {code}: {command}")))
-                    return
-            if self._automation_stop_requested:
-                self._queue.put(("automation_done", (False, "Автоматизация остановлена пользователем.", "stopped")))
-            else:
-                self._queue.put(("automation_done", (True, "Готово. Проверь логи и скриншоты в папке logs.")))
-        except Exception as error:
-            if self._automation_stop_requested:
-                self._queue.put(("automation_done", (False, "Автоматизация остановлена пользователем.", "stopped")))
-            else:
-                self._queue.put(("automation_done", (False, str(error))))
-        finally:
-            self._automation_process = None
-
-    def _append_automation_log(self, text: str) -> None:
-        if self._automation_log_console is not None and self._automation_log_console.winfo_exists():
-            self._automation_log_console.append(text)
-        elif self._automation_log_text is not None and self._automation_log_text.winfo_exists():
-            self._automation_log_text.insert(tk.END, text)
-            self._automation_log_text.see(tk.END)
-        else:
-            print(text, end="")
-
     def clear_all(self) -> None:
         if self._is_busy:
             return
@@ -2711,8 +5073,8 @@ class AppChecker(tk.Tk):
         self._summary_errors = 0
         self._update_summary_label()
         self.progress_var.set(0)
-        self.console_count_label.configure(text="Пока нет данных")
-        self.result_count_label.configure(text="Здесь появятся итоги проверки приложений")
+        self._refresh_consoles_bulk_label()
+        self.result_count_label.configure(text="· нет данных")
         self.status_label.configure(text="Готово")
         self.quick_stat_label.configure(text="Выберите консоли или проверьте все")
         self._update_stat_cards()

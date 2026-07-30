@@ -79,13 +79,19 @@ export async function formFooterScope(page, scope = page) {
     if (!(await set.isVisible().catch(() => false))) continue;
     const actionCount = await set.locator(
       'button[debug-id="button-next"], button[debug-id*="save" i], button',
-    ).filter({ hasText: /Next|Save|Back|Discard/i }).count().catch(() => 0);
+    ).filter({ hasText: /Next|Save|Back|Discard|Submit|Calculate/i }).count().catch(() => 0);
     if (!actionCount) continue;
     const box = await set.boundingBox().catch(() => null);
+    const hasNext = await set.locator(
+      'button[debug-id="button-next"], button',
+    ).filter({ hasText: /^\s*Next\s*$/i }).count().catch(() => 0);
+    const hasSubmit = await set.locator('button').filter({ hasText: /^\s*Submit\s*$/i }).count().catch(() => 0);
     const hasPrimaryAction = await set.locator(
       'button[debug-id="button-next"], button[debug-id*="save" i]',
     ).count().catch(() => 0);
-    const score = hasPrimaryAction * 10_000 + (box?.y ?? 0) + actionCount * 1_000;
+    // Strongly prefer footers that still have Next/Submit — Save-draft alone must not win.
+    const score = (hasNext * 100_000) + (hasSubmit * 80_000) + (hasPrimaryAction * 10_000)
+      + (box?.y ?? 0) + (actionCount * 1_000);
     if (score > bestScore) {
       bestScore = score;
       best = set;
@@ -357,36 +363,95 @@ export async function selectDropdownOption(page, triggerCandidates, optionName, 
 
 export async function sectionByTitle(page, title, timeout = DEFAULT_TIMEOUT) {
   const rx = title instanceof RegExp ? title : new RegExp(escapeRegex(title), 'i');
+  const exactSection = title instanceof RegExp
+    ? page.locator('console-section[htmltitle]').filter({ has: page.getByRole('heading', { name: rx }) })
+    : page.locator(`console-section[htmltitle=${JSON.stringify(String(title))} i]`);
   return firstVisible([
-    page.locator(`console-section[htmltitle=${JSON.stringify(String(title))}]`),
-    page.locator('console-section, section, .section').filter({ hasText: rx }),
+    exactSection,
+    page.locator('console-section').filter({ has: page.getByRole('heading', { name: rx }) }),
+    page.locator('section').filter({ has: page.getByRole('heading', { name: rx }) }),
   ], timeout);
 }
 
 export async function clickEditInSection(page, title, ctx, options = {}) {
-  await closeDialog(page, ctx);
+  await ensureMegaOverlayClosed(page, null, ctx, { timeout: 2_000 });
   const section = await sectionByTitle(page, title, options.timeout || DEFAULT_TIMEOUT);
   if (!section) throw makeError(`Settings section not found: ${title}`, 'SETTINGS_SECTION_NOT_FOUND', { section: ctx.section, target: title });
-  const result = await clickButton(page, ['Edit'], ctx, { ...options, scope: section, exact: true });
+  const result = await clickButton(page, ['Edit'], ctx, {
+    ...options,
+    scope: section,
+    exact: true,
+    afterClick: options.afterClick ?? 'quick',
+    waitTimeout: options.waitTimeout ?? 2_000,
+  });
   if (!options.dryRun) {
-    const dialog = await activeMegaOverlay(page, title, 5_000) || await activeDialog(page, 2_000);
+    // Require the titled mega-overlay. Falling back to any dialog caused App category
+    // to be mistaken for the contact editor (modal-inside-modal hang).
+    const dialog = await activeMegaOverlay(page, title, options.openTimeout || 5_000);
     if (!dialog) throw makeError(`Edit dialog did not open: ${title}`, 'DIALOG_NOT_OPENED', { section: ctx.section, target: title });
   }
   return result;
 }
 
 export async function closeDialog(page, ctx, options = {}) {
-  const dialog = await activeDialog(page, options.timeout || 2_000);
+  const dialog = await activeDialog(page, options.timeout || 1_000);
   if (!dialog) return false;
-  const button = await findButton(dialog, ['Close', 'Cancel', 'Done'], { exact: true, timeout: 1_500 });
+  const button = await firstVisible([
+    dialog.getByRole('button', { name: /^Close$/i }),
+    dialog.locator('button[aria-label="Close"], button.close-icon-button'),
+    dialog.getByRole('button', { name: /^(Cancel|Done)$/i }),
+  ], 800);
   if (button && await enabled(button)) {
     ctx.logger.info('Close dialog', { section: ctx.section });
-    await button.click().catch(() => {});
+    await button.click({ timeout: 1_500 }).catch(() => {});
   } else {
     await page.keyboard.press('Escape').catch(() => {});
   }
-  await dialog.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {});
+  await dialog.waitFor({ state: 'hidden', timeout: options.hideTimeout || 2_500 }).catch(() => {});
   return true;
+}
+
+/**
+ * Close an open mega-overlay (optionally matching title) instead of waiting forever.
+ * Play Console often leaves "App category" open after Save with the Save button disabled.
+ */
+export async function ensureMegaOverlayClosed(page, title, ctx, options = {}) {
+  const timeout = options.timeout ?? 3_500;
+  const deadline = Date.now() + timeout;
+  let closedOnce = false;
+  while (Date.now() < deadline) {
+    const overlay = title
+      ? await activeMegaOverlay(page, title, 250)
+      : await activeDialog(page, 250);
+    if (!overlay) return true;
+    const closeBtn = await firstVisible([
+      overlay.getByRole('button', { name: /^Close$/i }),
+      overlay.locator('button[aria-label="Close"], button.close-icon-button'),
+    ], 400);
+    if (closeBtn) {
+      ctx.logger.info('Close mega overlay', { section: ctx.section, title: title || 'active' });
+      await closeBtn.click({ timeout: 1_500 }).catch(() => {});
+      closedOnce = true;
+    } else {
+      await page.keyboard.press('Escape').catch(() => {});
+      closedOnce = true;
+    }
+    await waitForUi(page, { mode: 'quick', timeout: 700, settle: 30 });
+  }
+  const stillOpen = title
+    ? await activeMegaOverlay(page, title, 200)
+    : await activeDialog(page, 200);
+  if (stillOpen) {
+    if (options.throwIfOpen) {
+      throw makeError(
+        `Could not close overlay${title ? `: ${title}` : ''}`,
+        'OVERLAY_STILL_OPEN',
+        { section: ctx.section, target: title || undefined },
+      );
+    }
+    return false;
+  }
+  return closedOnce || true;
 }
 
 export async function saveChanges(page, changed, ctx, options = {}) {
@@ -404,7 +469,10 @@ export async function saveChanges(page, changed, ctx, options = {}) {
   }
   if (!changed && !options.forceSave) {
     ctx.logger.info('Section already has expected values; save is not required', { section: ctx.section });
-    if (options.closeIfUnchanged) await closeDialog(page, ctx);
+    if (options.closeIfUnchanged) {
+      if (options.overlayTitle) await ensureMegaOverlayClosed(page, options.overlayTitle, ctx, { timeout: 3_000, throwIfOpen: options.throwIfOverlayOpen });
+      else await closeDialog(page, ctx, { timeout: 800, hideTimeout: 2_000 });
+    }
     return { changed: false };
   }
   if (!changed && options.forceSave) {
@@ -418,7 +486,10 @@ export async function saveChanges(page, changed, ctx, options = {}) {
     }
     if (!button || !(await enabled(button))) {
       ctx.logger.info('Save skipped; control not available or disabled', { section: ctx.section });
-      if (options.closeIfUnchanged) await closeDialog(page, ctx);
+      if (options.closeIfUnchanged) {
+        if (options.overlayTitle) await ensureMegaOverlayClosed(page, options.overlayTitle, ctx, { timeout: 3_000, throwIfOpen: options.throwIfOverlayOpen });
+        else await closeDialog(page, ctx, { timeout: 800, hideTimeout: 2_000 });
+      }
       return { changed: false };
     }
   }
@@ -427,12 +498,22 @@ export async function saveChanges(page, changed, ctx, options = {}) {
     exact: true,
     timeout: options.timeout || DEFAULT_TIMEOUT,
     footer: false,
+    waitForEnabled: options.waitForEnabled,
     afterClick: options.afterClick ?? (options.footer ? 'navigation' : 'full'),
     clickTimeout: 2_000,
   });
   if (options.waitForDialogClose) {
-    const dialog = await activeDialog(page, 500);
-    if (dialog) await dialog.waitFor({ state: 'hidden', timeout: 12_000 }).catch(() => {});
+    if (options.overlayTitle) {
+      await ensureMegaOverlayClosed(page, options.overlayTitle, ctx, {
+        timeout: options.dialogCloseTimeout || 4_000,
+        throwIfOpen: options.throwIfOverlayOpen ?? true,
+      });
+    } else {
+      const dialog = await activeDialog(page, 400);
+      if (dialog) {
+        await ensureMegaOverlayClosed(page, null, ctx, { timeout: options.dialogCloseTimeout || 3_500 });
+      }
+    }
   }
   return result;
 }
@@ -456,6 +537,29 @@ export async function completeFormWizard(page, ctx, options = {}) {
     .join('|'),
   ).catch(() => '');
 
+  const findWizardNext = async (footer) => (
+    await findButton(footer, ['Next'], { exact: true, timeout: 800 })
+    || await findButton(page, ['Next'], { exact: true, timeout: 1_000 })
+  );
+
+  const findWizardSave = async (footer) => {
+    // Prefer real completion controls over draft Save when both exist.
+    const preferred = list(saveNames).filter(name => /submit|calculate/i.test(String(name)));
+    const fallback = list(saveNames).filter(name => !/submit|calculate/i.test(String(name)));
+    for (const group of [preferred, fallback]) {
+      if (!group.length) continue;
+      const button = await findButton(footer, group, { exact: true, timeout: 600 })
+        || await findButton(page, group, { exact: true, timeout: 800 });
+      if (button) return button;
+    }
+    return null;
+  };
+
+  const nextStillAvailable = async () => {
+    const next = await findButton(page, ['Next'], { exact: true, timeout: 400 });
+    return Boolean(next && await enabled(next));
+  };
+
   for (let step = 0; step < maxSteps; step += 1) {
     await waitForUi(page, { mode: 'quick', timeout: 2_000, settle: 40 });
 
@@ -466,52 +570,126 @@ export async function completeFormWizard(page, ctx, options = {}) {
     }
 
     const footer = await formFooterScope(page);
-    const saveButton = await findButton(footer, saveNames, { exact: true, timeout: 1_500 });
-    const canSave = !options.canSave || await options.canSave({ page, step, groups, changed, saveButton });
+    const nextButton = await findWizardNext(footer);
+    let nextEnabled = nextButton ? await enabled(nextButton) : false;
+    if (nextButton && !nextEnabled && (options.waitForEnabled ?? 3_000) > 0) {
+      const enabledDeadline = Date.now() + (options.waitForEnabled ?? 3_000);
+      while (!nextEnabled && Date.now() < enabledDeadline) {
+        await page.waitForTimeout(100);
+        nextEnabled = await enabled(nextButton);
+      }
+    }
+    if (nextButton && nextEnabled) {
+      if (options.dryRun) {
+        ctx.logger.info('[DRY] Wizard reached Next control; navigation was not performed', { section: ctx.section, step });
+        return { changed: false, groups, saved: false, dryRun: true };
+      }
+      const beforeStep = await readState();
+      ctx.logger.info('Click button', { section: ctx.section, target: 'Next' });
+      await nextButton.scrollIntoViewIfNeeded().catch(() => {});
+      try {
+        await nextButton.click({ timeout: 2_000 });
+      } catch {
+        await nextButton.click({ timeout: 2_000, force: true });
+      }
+      const deadline = Date.now() + (options.stepTimeout || 12_000);
+      do {
+        await waitForUi(page, { mode: 'quick', timeout: 1_000, settle: 50 });
+        if (await readState() !== beforeStep) break;
+        await page.waitForTimeout(100);
+      } while (Date.now() < deadline);
+      continue;
+    }
+
+    // Next is present but disabled — one more answer pass can unlock it when
+    // a prior Yes exposed follow-up radios, or the first pass missed unique-name groups.
+    if (nextButton && !nextEnabled && options.onStep && step < maxSteps - 1) {
+      const retry = await options.onStep();
+      changed = changed || Boolean(retry?.changed);
+      groups += Number(retry?.groups || 0);
+      const retryDeadline = Date.now() + Math.min(options.waitForEnabled ?? 3_000, 2_500);
+      while (!(await enabled(nextButton)) && Date.now() < retryDeadline) {
+        await page.waitForTimeout(100);
+      }
+      if (await enabled(nextButton)) {
+        continue;
+      }
+    }
+
+    const saveButton = await findWizardSave(footer);
+    const blockDraftSave = options.blockSaveWhileNext !== false && await nextStillAvailable();
+    if (blockDraftSave) {
+      ctx.logger.warn('Skip Save while Next is still available on the page', { section: ctx.section, step });
+      // Force another lap so Next is clicked instead of saving a mid-wizard draft.
+      if (options.onStep && step < maxSteps - 1) continue;
+    }
+    const canSave = !blockDraftSave && (!options.canSave || await options.canSave({ page, step, groups, changed, saveButton }));
     if (saveButton && await enabled(saveButton) && canSave) {
       if (options.dryRun) {
         ctx.logger.info('[DRY] Wizard reached Save control', { section: ctx.section, step });
         return { changed: false, groups, saved: false, dryRun: true };
       }
-      await clickButton(page, saveNames, ctx, {
-        scope: footer,
-        exact: true,
-        clickTimeout: 2_000,
-        afterClick: 'navigation',
-        waitTimeout: 10_000,
-      });
+      const saveLabel = (await saveButton.innerText().catch(() => '') || 'Save').replace(/\s+/g, ' ').trim();
+      ctx.logger.info('Click button', { section: ctx.section, target: saveLabel });
+      await saveButton.scrollIntoViewIfNeeded().catch(() => {});
+      try {
+        await saveButton.click({ timeout: 2_000 });
+      } catch {
+        await saveButton.click({ timeout: 2_000, force: true });
+      }
+      await waitForUi(page, { mode: 'navigation', timeout: 10_000, settle: 120 });
       saved = true;
       changed = true;
+      // Mid-questionnaire "Save" only creates a draft. Keep going if Next is still there.
+      if (await nextStillAvailable()) {
+        ctx.logger.warn('Save did not finish the wizard; Next is still available', { section: ctx.section, step });
+        saved = false;
+        continue;
+      }
       return { changed, groups, saved };
     }
 
-    const beforeStep = await readState();
-    const next = await clickButton(page, ['Next'], ctx, {
-      scope: footer,
-      optional: true,
-      exact: true,
-      footer: false,
-      waitForEnabled: options.waitForEnabled ?? 3_000,
-      clickTimeout: 2_000,
-      afterClick: 'none',
+    if (!nextButton) {
+      if (saveButton && !changed) {
+        ctx.logger.info('Wizard is already saved; final Save control is disabled', {
+          section: ctx.section,
+          step,
+        });
+        return { changed: false, groups, saved: false, alreadySaved: true };
+      }
+      throw makeError(
+        saveButton
+          ? `Wizard changes could not be saved at step ${step + 1}`
+          : `Wizard actions were not found at step ${step + 1}`,
+        saveButton ? 'WIZARD_SAVE_DISABLED' : 'WIZARD_ACTIONS_NOT_FOUND',
+        { section: ctx.section, step },
+      );
+    }
+    ctx.logger.warn('Wizard Next button is still disabled after answering the visible step', {
+      section: ctx.section,
+      step,
     });
-    if (!next.found) break;
-    if (next.disabled) break;
-    if (!next.clicked) break;
-    const deadline = Date.now() + (options.stepTimeout || 12_000);
-    do {
-      await waitForUi(page, { mode: 'quick', timeout: 1_000, settle: 50 });
-      if (await readState() !== beforeStep) break;
-      await page.waitForTimeout(100);
-    } while (Date.now() < deadline);
+    throw makeError(
+      `Wizard step ${step + 1} is incomplete; Next is still disabled`,
+      'WIZARD_STEP_INCOMPLETE',
+      { section: ctx.section, step },
+    );
   }
 
   if (!options.dryRun) {
+    if (await nextStillAvailable()) {
+      throw makeError(
+        `Wizard still has an enabled Next after ${maxSteps} steps; Content Rating was not finished`,
+        'WIZARD_MAX_STEPS',
+        { section: ctx.section, maxSteps },
+      );
+    }
     const footer = await formFooterScope(page);
-    const fallback = await clickButton(page, saveNames, ctx, {
+    const fallback = await clickButton(page, saveNames.filter(name => /submit|calculate/i.test(String(name))).concat(saveNames), ctx, {
       scope: footer,
       optional: true,
       exact: true,
+      allowDisabled: true,
       clickTimeout: 2_000,
       afterClick: 'navigation',
       waitTimeout: 10_000,
@@ -519,7 +697,13 @@ export async function completeFormWizard(page, ctx, options = {}) {
     if (fallback.clicked) {
       saved = true;
       changed = true;
+      return { changed, groups, saved };
     }
+    throw makeError(
+      `Wizard exceeded the maximum of ${maxSteps} steps without reaching a final Save control`,
+      'WIZARD_MAX_STEPS',
+      { section: ctx.section, maxSteps },
+    );
   }
 
   return { changed, groups, saved };
@@ -533,20 +717,37 @@ export async function answerVisibleRadioGroups(page, ratingConfig, ctx, options 
   for (let pass = 0; pass < 8; pass += 1) {
     const groups = await page.locator('input[type="radio"]:visible').evaluateAll(inputs => {
       const map = new Map();
+      const rawNameCounts = new Map();
       for (const input of inputs) {
-        const name = input.name || input.getAttribute('name') || '';
-        if (!name) continue;
+        const rawName = input.name || input.getAttribute('name') || '';
+        if (rawName) rawNameCounts.set(rawName, (rawNameCounts.get(rawName) || 0) + 1);
+      }
+      for (const input of inputs) {
+        const rawName = input.name || input.getAttribute('name') || '';
+        if (!rawName) continue;
+        // Content Rating shares one raw name per Yes/No group. Data Safety can
+        // assign a unique --N name to every option, so only normalize suffixes
+        // when a raw name does not already identify a multi-option group.
+        const name = (rawNameCounts.get(rawName) || 0) > 1
+          ? rawName
+          : rawName.replace(/--\d+$/, '');
         const label = input.labels?.[0]?.innerText?.trim() || input.getAttribute('aria-label') || '';
-        const isChecked = input.checked || input.getAttribute('aria-checked') === 'true';
+        const isChecked = Boolean(input.checked || input.getAttribute('aria-checked') === 'true');
         if (!map.has(name)) {
-          let container = input.closest('material-radio-group, console-form-row, fieldset, question-card, console-block-1-column');
+          let container = input.closest(
+            'material-radio-group, [role="radiogroup"], console-form-row, fieldset, question-card, console-block-1-column, step-data-collection',
+          );
           if (!container) container = input.parentElement?.parentElement?.parentElement;
           const question = String(container?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1_500);
-          map.set(name, { name, question, options: [], checkedLabel: '' });
+          map.set(name, { name, question, options: [] });
         }
         const group = map.get(name);
-        group.options.push(label);
-        if (isChecked) group.checkedLabel = label;
+        group.options.push({
+          label,
+          rawName,
+          id: input.id || '',
+          checked: isChecked,
+        });
       }
       return [...map.values()];
     });
@@ -554,7 +755,8 @@ export async function answerVisibleRadioGroups(page, ratingConfig, ctx, options 
     let changedThisPass = false;
     for (const group of groups) {
       if (seen.has(group.name)) continue;
-      const yesNo = group.options.some(value => /^yes$/i.test(value)) && group.options.some(value => /^no$/i.test(value));
+      const labels = group.options.map(option => option.label);
+      const yesNo = labels.some(value => /^yes$/i.test(value)) && labels.some(value => /^no$/i.test(value));
       if (!yesNo) continue;
 
       let desired = '';
@@ -569,7 +771,20 @@ export async function answerVisibleRadioGroups(page, ratingConfig, ctx, options 
         throw makeError(`No configured Content Rating answer for: ${group.question.slice(0, 180)}`, 'CONTENT_RATING_ANSWER_MISSING');
       }
 
-      if (group.checkedLabel && textRx(desired, true).test(group.checkedLabel)) {
+      const desiredRx = textRx(desired, true);
+      // Prefer exact "No" over longer labels like "No, but user data is automatically deleted..."
+      const pickOption = () => {
+        if (/^no$/i.test(desired)) {
+          return group.options.find(option => /^no$/i.test(option.label))
+            || group.options.find(option => desiredRx.test(option.label));
+        }
+        return group.options.find(option => desiredRx.test(option.label));
+      };
+
+      const already = group.options.find(option => option.checked && (
+        /^no$/i.test(desired) ? /^no$/i.test(option.label) : desiredRx.test(option.label)
+      ));
+      if (already) {
         seen.add(group.name);
         ctx.logger.info('Radio group already has expected answer', {
           section: ctx.section,
@@ -579,18 +794,35 @@ export async function answerVisibleRadioGroups(page, ratingConfig, ctx, options 
         continue;
       }
 
-      const groupLocator = page.locator(`input[type="radio"][name=${JSON.stringify(group.name)}]`);
+      const option = pickOption();
+      if (!option) throw makeError(`Content Rating option not found: ${desired}`, 'CONTENT_RATING_OPTION_NOT_FOUND');
+
       let chosen = null;
-      const count = await groupLocator.count();
-      for (let index = 0; index < count; index += 1) {
-        const item = groupLocator.nth(index);
-        const label = await item.evaluate(input => input.labels?.[0]?.innerText?.trim() || input.getAttribute('aria-label') || '');
-        if (textRx(desired, true).test(label) && await item.isVisible().catch(() => false)) {
-          chosen = item;
-          break;
+      if (option.id) {
+        const byId = page.locator(`input[type="radio"][id=${JSON.stringify(option.id)}]`);
+        if (await byId.count().catch(() => 0)) chosen = byId.first();
+      }
+      if (!chosen) {
+        // Classic questionnaires share one name for Yes/No; Data Safety uses unique --N names.
+        const byName = page.locator(`input[type="radio"][name=${JSON.stringify(option.rawName)}]`);
+        const count = await byName.count();
+        for (let index = 0; index < count; index += 1) {
+          const item = byName.nth(index);
+          if (!(await item.isVisible().catch(() => false))) continue;
+          const label = await item.evaluate(
+            input => input.labels?.[0]?.innerText?.trim() || input.getAttribute('aria-label') || '',
+          );
+          const matches = /^no$/i.test(desired)
+            ? /^no$/i.test(label)
+            : desiredRx.test(label);
+          if (matches) {
+            chosen = item;
+            break;
+          }
         }
       }
       if (!chosen) throw makeError(`Content Rating option not found: ${desired}`, 'CONTENT_RATING_OPTION_NOT_FOUND');
+
       if (options.dryRun) {
         ctx.logger.info('[DRY] would answer Content Rating group', { section: ctx.section, answer: desired, question: group.question.slice(0, 150) });
       } else {

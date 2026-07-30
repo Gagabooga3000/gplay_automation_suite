@@ -87,9 +87,12 @@ try {
   if (!endpoint) throw new Error('Octo did not return ws_endpoint or debug_port');
   console.log(`[OK] CDP endpoint: ${endpoint}`);
   if (writeEnv) {
-    updateEnvValue(path.resolve('.env'), 'OCTO_CDP_URL', endpoint);
-    updateEnvValue(path.resolve('.env'), 'OCTO_PROFILE_UUID', uuid);
-    console.log('[OK] .env updated.');
+    const envFile = path.resolve('.env');
+    updateEnvValue(envFile, 'BROWSER_PROVIDER', 'octo');
+    updateEnvValue(envFile, 'OCTO_CDP_URL', endpoint);
+    updateEnvValue(envFile, 'OCTO_PROFILE_UUID', uuid);
+    // Keep Dolphin keys untouched — discoverCdpUrl isolates providers per job.
+    console.log('[OK] .env updated for this Octo profile only', { uuid });
   }
 } catch (error) {
   console.error('[ERROR] Could not start Octo profile:', error.message);

@@ -1,2 +1,5 @@
+Pillow>=10.0.0
 requests
 beautifulsoup4
+telethon>=1.34.0
+PySocks>=1.7.1

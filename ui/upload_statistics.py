@@ -1,437 +1,379 @@
+﻿"""Efficiency dashboard statistics panel (CRM /admin/efficiency-dashboard)."""
+
 from __future__ import annotations
 
 import tkinter as tk
-from collections import Counter, defaultdict
-from datetime import date, timedelta
+from collections.abc import Callable
+from datetime import date, datetime
 from tkinter import ttk
 
-from .dashboard import StatCardsBar
-from .theme import StyleManager
-
-MONTH_NAMES_RU = (
-    "", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
-    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+from services.efficiency import (
+    GRANULARITIES,
+    PRESETS,
+    EfficiencyDashboard,
+    format_period_label,
+    period_for_preset,
 )
-
-def _month_key(value: date) -> str:
-    return value.strftime("%Y-%m")
-
-
-def _month_title(key: str) -> str:
-    year, month = key.split("-")
-    return f"{MONTH_NAMES_RU[int(month)]} {year}"
+from .components import DarkScrollbar, FilterChip, SegmentedTabs
+from .theme import SoftButton, StyleManager
 
 
-def _week_start(value: date) -> date:
-    return value - timedelta(days=value.weekday())
+def _parse_iso_date(value: str) -> date | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _to_iso(value: str | date) -> str:
+    if isinstance(value, date):
+        return value.isoformat()
+    parsed = _parse_iso_date(str(value))
+    return parsed.isoformat() if parsed else str(value or "").strip()
+
+
+def _to_display(value: str | date) -> str:
+    if isinstance(value, date):
+        return value.strftime("%d.%m.%Y")
+    parsed = _parse_iso_date(str(value))
+    return parsed.strftime("%d.%m.%Y") if parsed else str(value or "")
+
+
+class UploadStatisticsPanel(ttk.Frame):
+    """CRM efficiency dashboard embedded in the Statistics tab."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        dashboard: EfficiencyDashboard | dict | None = None,
+        *,
+        source_text: str = "",
+        on_reload: Callable[[str, str, str], None] | None = None,
+        on_open_report: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(parent, style="Root.TFrame")
+        self.on_reload = on_reload
+        self.on_open_report = on_open_report
+        self.source_text = source_text
+        self.dashboard = EfficiencyDashboard.from_dict(dashboard) if isinstance(dashboard, dict) else dashboard
+        self._preset = "month"
+        self._preset_chips: dict[str, FilterChip] = {}
+        self._block_trees: dict[str, ttk.Treeview] = {}
+
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+
+        shell = tk.Frame(self, bg=StyleManager.BG_ROOT)
+        shell.grid(row=0, column=0, sticky="nsew")
+        shell.rowconfigure(0, weight=1)
+        shell.columnconfigure(0, weight=1)
+
+        self._page_canvas = tk.Canvas(shell, bg=StyleManager.BG_ROOT, highlightthickness=0, bd=0)
+        page_bar = ttk.Scrollbar(shell, orient=tk.VERTICAL, command=self._page_canvas.yview)
+        self._page_canvas.configure(yscrollcommand=page_bar.set)
+        self._page_canvas.grid(row=0, column=0, sticky="nsew")
+        page_bar.grid(row=0, column=1, sticky="ns")
+
+        self._body = ttk.Frame(self._page_canvas, style="Root.TFrame")
+        self._page_window = self._page_canvas.create_window((0, 0), window=self._body, anchor="nw")
+        self._body.bind("<Configure>", lambda _e: self._page_canvas.configure(scrollregion=self._page_canvas.bbox("all")))
+        self._page_canvas.bind("<Configure>", lambda e: self._page_canvas.itemconfigure(self._page_window, width=e.width))
+        self._bind_page_wheel(self._page_canvas)
+        self._bind_page_wheel(self._body)
+        self.bind("<Enter>", self._activate_page_wheel)
+        self.bind("<Leave>", self._deactivate_page_wheel)
+
+        header = ttk.Frame(self._body, style="Root.TFrame")
+        header.pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(header, text="Дашборд эффективности", style="Title.TLabel").pack(anchor="w")
+        self.subtitle_label = ttk.Label(header, text=source_text or "Данные только с CRM efficiency-dashboard.", style="Muted.TLabel")
+        self.subtitle_label.pack(anchor="w", pady=(4, 0))
+
+        controls = StyleManager.card_frame(self._body, padx=12, pady=10)
+        controls.pack(fill=tk.X, pady=(0, 12))
+
+        presets = tk.Frame(controls, bg=StyleManager.BG_CARD)
+        presets.pack(fill=tk.X)
+        for key, label in PRESETS:
+            chip = FilterChip(
+                presets,
+                label,
+                active=key == self._preset,
+                color=StyleManager.ACCENT_TEAL,
+                command=lambda k=key: self._apply_preset(k),
+            )
+            chip.pack(side=tk.LEFT, padx=(0, 6))
+            self._preset_chips[key] = chip
+
+        row = tk.Frame(controls, bg=StyleManager.BG_CARD)
+        row.pack(fill=tk.X, pady=(10, 0))
+        tk.Label(row, text="С", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_SMALL).pack(side=tk.LEFT)
+        self.from_var = tk.StringVar()
+        self.until_var = tk.StringVar()
+        self.granularity_var = tk.StringVar(value="По дням")
+        from_entry = StyleManager.entry_widget(row, textvariable=self.from_var, width=12)
+        from_entry.pack(side=tk.LEFT, padx=(6, 10), ipady=3)
+        tk.Label(row, text="по", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_SMALL).pack(side=tk.LEFT)
+        until_entry = StyleManager.entry_widget(row, textvariable=self.until_var, width=12)
+        until_entry.pack(side=tk.LEFT, padx=(6, 10), ipady=3)
+        tk.Label(row, text="Детализация", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_SMALL).pack(
+            side=tk.LEFT, padx=(8, 6)
+        )
+        self.granularity_box = ttk.Combobox(
+            row,
+            textvariable=self.granularity_var,
+            values=[label for _, label in GRANULARITIES],
+            state="readonly",
+            width=14,
+        )
+        self.granularity_box.pack(side=tk.LEFT)
+        SoftButton(row, text="Показать", style="Primary.TButton", command=self._reload_custom).pack(side=tk.LEFT, padx=(10, 0))
+        SoftButton(row, text="Обновить", style="Secondary.TButton", command=self._reload_current).pack(side=tk.LEFT, padx=(6, 0))
+        SoftButton(row, text="Сформировать отчёт", style="Accent.TButton", command=self._open_report).pack(
+            side=tk.RIGHT
+        )
+
+        self.period_label = tk.Label(
+            controls,
+            text="",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT_SECONDARY,
+            font=StyleManager.FONT_SMALL,
+            anchor="w",
+            justify=tk.LEFT,
+        )
+        self.period_label.pack(fill=tk.X, pady=(10, 0))
+
+        self.cards_host = tk.Frame(self._body, bg=StyleManager.BG_ROOT)
+        self.cards_host.pack(fill=tk.X, pady=(0, 12))
+
+        tables_card = StyleManager.card_frame(self._body, padx=10, pady=10)
+        tables_card.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
+        self._tables_card = tables_card
+        tk.Label(
+            tables_card,
+            text="Динамика по статусам",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT,
+            font=StyleManager.FONT_CARD_TITLE,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 8))
+        self.notebook = SegmentedTabs(tables_card, bg=StyleManager.BG_CARD)
+        self.notebook.pack(fill=tk.BOTH, expand=True)
+
+        if self.dashboard is not None:
+            self.set_dashboard(self.dashboard, source_text=source_text)
+        else:
+            start, end = period_for_preset("month")
+            self.from_var.set(_to_display(start))
+            self.until_var.set(_to_display(end))
+
+    def set_dataset(self, dashboard: EfficiencyDashboard | dict | list | None, source_text: str = "") -> None:
+        """Compatibility wrapper used by app.py."""
+        if isinstance(dashboard, list):
+            # Legacy upload-records payload — ignore, wait for efficiency reload.
+            if source_text:
+                self.subtitle_label.configure(text=source_text)
+            return
+        self.set_dashboard(dashboard, source_text=source_text)
+
+    def set_dashboard(self, dashboard: EfficiencyDashboard | dict | None, source_text: str = "") -> None:
+        if isinstance(dashboard, dict):
+            dashboard = EfficiencyDashboard.from_dict(dashboard)
+        self.dashboard = dashboard
+        if source_text:
+            self.source_text = source_text
+            self.subtitle_label.configure(text=source_text)
+        if dashboard is None:
+            return
+
+        self.from_var.set(_to_display(dashboard.date_from))
+        self.until_var.set(_to_display(dashboard.date_until))
+        gran_label = next((label for key, label in GRANULARITIES if key == dashboard.granularity), "По дням")
+        self.granularity_var.set(gran_label)
+        period = dashboard.period_label or format_period_label(dashboard.date_from, dashboard.date_until)
+        period = period.replace("Период:", "").strip()
+        # CRM period text may already include the transitions note
+        if "переходы" in period.casefold():
+            self.period_label.configure(text=f"Период: {period}")
+        else:
+            self.period_label.configure(
+                text=f"Период: {period} · переходы в операционные статусы (уникальные консоли)"
+            )
+        self._render_cards(dashboard)
+        self._render_blocks(dashboard)
+
+    def _render_cards(self, dashboard: EfficiencyDashboard) -> None:
+        for child in self.cards_host.winfo_children():
+            child.destroy()
+        if not dashboard.cards:
+            tk.Label(
+                self.cards_host,
+                text="Нет итоговых карточек за выбранный период",
+                bg=StyleManager.BG_ROOT,
+                fg=StyleManager.TEXT_MUTED,
+            ).pack(anchor="w")
+            return
+
+        grid = tk.Frame(self.cards_host, bg=StyleManager.BG_ROOT)
+        grid.pack(fill=tk.X)
+        columns = min(4, max(1, len(dashboard.cards)))
+        for index in range(columns):
+            grid.columnconfigure(index, weight=1, uniform="eff_cards")
+
+        for index, card in enumerate(dashboard.cards):
+            frame = StyleManager.card_frame(grid, padx=12, pady=10, elevated=True)
+            frame.grid(row=index // columns, column=index % columns, sticky="nsew", padx=(0 if index % columns == 0 else 8, 0), pady=(0, 8))
+            tk.Label(frame, text=card.label, bg=StyleManager.BG_CARD_ELEVATED, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE, anchor="w").pack(
+                fill=tk.X
+            )
+            metrics = tk.Frame(frame, bg=StyleManager.BG_CARD_ELEVATED)
+            metrics.pack(fill=tk.X, pady=(8, 0))
+            for item in card.items:
+                cell = tk.Frame(metrics, bg=StyleManager.BG_SURFACE, padx=8, pady=6)
+                cell.pack(side=tk.LEFT, padx=(0, 6), pady=2)
+                color = item.color or StyleManager.ACCENT_TEAL
+                tk.Label(cell, text=str(item.value), bg=StyleManager.BG_SURFACE, fg=color, font=("Segoe UI", 14, "bold")).pack(anchor="w")
+                tk.Label(cell, text=item.label, bg=StyleManager.BG_SURFACE, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_TINY).pack(anchor="w")
+
+    def _render_blocks(self, dashboard: EfficiencyDashboard) -> None:
+        if getattr(self, "notebook", None) is not None:
+            try:
+                self.notebook.destroy()
+            except tk.TclError:
+                pass
+        self.notebook = SegmentedTabs(self._tables_card, bg=StyleManager.BG_CARD)
+        self.notebook.pack(fill=tk.BOTH, expand=True)
+        self._block_trees.clear()
+
+        buckets = list(dashboard.buckets)
+        if not buckets and dashboard.blocks:
+            keys: list[str] = []
+            for series in dashboard.blocks[0].series:
+                for key in series.values:
+                    if key not in keys:
+                        keys.append(key)
+            from services.efficiency import EfficiencyBucket
+
+            buckets = [
+                EfficiencyBucket(
+                    key=key,
+                    label=key[8:] if len(key) >= 10 and key[4] == "-" else key,
+                )
+                for key in keys
+            ]
+
+        if not dashboard.blocks:
+            empty = ttk.Frame(self.notebook.body, style="Card.TFrame", padding=16)
+            self.notebook.add("empty", "Нет данных", empty)
+            ttk.Label(empty, text="За выбранный период нет рядов статусов.", style="Muted.TLabel").pack(anchor="w")
+            return
+
+        for block in dashboard.blocks:
+            frame = ttk.Frame(self.notebook.body, style="Card.TFrame")
+            tab_key = block.key or block.label
+            short = block.label.replace(" — статусы", "").replace(" — даты CRM", "")
+            self.notebook.add(tab_key, short[:28], frame)
+            frame.rowconfigure(0, weight=1)
+            frame.columnconfigure(0, weight=1)
+
+            columns = ["day", *[series.key for series in block.series]]
+            headings = ["Дата", *[series.label for series in block.series]]
+            tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+            for column, heading in zip(columns, headings):
+                tree.heading(column, text=heading)
+                tree.column(column, width=110 if column == "day" else 90, minwidth=70, anchor=tk.CENTER if column != "day" else tk.W)
+            ybar = DarkScrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
+            xbar = DarkScrollbar(frame, orient=tk.HORIZONTAL, command=tree.xview)
+            tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+            tree.grid(row=0, column=0, sticky="nsew")
+            ybar.grid(row=0, column=1, sticky="ns")
+            xbar.grid(row=1, column=0, sticky="ew")
+
+            value_maps = {series.key: series.values for series in block.series}
+            for bucket in buckets:
+                values = [bucket.label]
+                for series in block.series:
+                    number = value_maps.get(series.key, {}).get(bucket.key, 0)
+                    values.append(str(number) if number else "")
+                tree.insert("", tk.END, values=values)
+            self._block_trees[tab_key] = tree
+
+        if dashboard.blocks:
+            self.notebook.select(dashboard.blocks[0].key or dashboard.blocks[0].label)
+
+    def _granularity_key(self) -> str:
+        label = self.granularity_var.get()
+        return next((key for key, text in GRANULARITIES if text == label), "day")
+
+    def _apply_preset(self, preset: str) -> None:
+        self._preset = preset
+        for key, chip in self._preset_chips.items():
+            chip.set_active(key == preset)
+        start, end = period_for_preset(preset)
+        self.from_var.set(_to_display(start))
+        self.until_var.set(_to_display(end))
+        self._request_reload(_to_iso(start), _to_iso(end), self._granularity_key())
+
+    def _reload_custom(self) -> None:
+        start = _parse_iso_date(self.from_var.get())
+        end = _parse_iso_date(self.until_var.get())
+        if start is None or end is None:
+            self.period_label.configure(text="Укажите даты в формате ДД.ММ.ГГГГ или ГГГГ-ММ-ДД")
+            return
+        if end < start:
+            start, end = end, start
+        self._preset = "custom"
+        for chip in self._preset_chips.values():
+            chip.set_active(False)
+        self._request_reload(_to_iso(start), _to_iso(end), self._granularity_key())
+
+    def _reload_current(self) -> None:
+        if self._preset in dict(PRESETS):
+            self._apply_preset(self._preset)
+            return
+        self._reload_custom()
+
+    def _request_reload(self, date_from: str, date_until: str, granularity: str) -> None:
+        if self.on_reload is None:
+            return
+        self.on_reload(date_from, date_until, granularity)
+
+    def _open_report(self) -> None:
+        if self.on_open_report is not None:
+            self.on_open_report()
+            return
+        from tkinter import messagebox
+
+        messagebox.showinfo("Отчёт", "Отчёт доступен после загрузки статистики из приложения.")
+
+    def _bind_page_wheel(self, widget: tk.Misc) -> None:
+        widget.bind("<Enter>", lambda _e: self._activate_page_wheel(), add="+")
+        widget.bind("<Leave>", lambda _e: None, add="+")
+
+    def _activate_page_wheel(self, _event=None) -> None:
+        self._page_canvas.bind_all("<MouseWheel>", self._on_page_wheel)
+
+    def _deactivate_page_wheel(self, _event=None) -> None:
+        self._page_canvas.unbind_all("<MouseWheel>")
+
+    def _on_page_wheel(self, event) -> str:
+        self._page_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        return "break"
 
 
 class UploadStatisticsWindow(tk.Toplevel):
-    """Fast, local aggregation view for the full CRM uploads table."""
+    """Optional standalone window wrapper."""
 
-    def __init__(self, parent: tk.Misc, records: list[dict[str, object]], *, source_text: str = "") -> None:
-        super().__init__(parent)
-        self.title("Статистика загрузок")
-        self.geometry("1220x780")
-        self.minsize(950, 650)
+    def __init__(self, master: tk.Misc, dashboard: EfficiencyDashboard | dict | None = None, *, source_text: str = "") -> None:
+        super().__init__(master)
+        self.title("Дашборд эффективности")
+        self.geometry("1180x780")
         self.configure(bg=StyleManager.BG_ROOT)
-        self.transient(parent.winfo_toplevel())
-        all_records = [
-            record
-            for record in records
-            if isinstance(record.get("uploaded_on"), date) or record.get("source") == "warehouse"
-        ]
-        self.records = [record for record in all_records if record.get("source", "upload") != "warehouse"]
-        self.publications = [record for record in all_records if record.get("source") == "warehouse"]
-        self._month_var = tk.StringVar()
-
-        root = ttk.Frame(self, style="Root.TFrame", padding=18)
-        root.pack(fill=tk.BOTH, expand=True)
-        root.rowconfigure(5, weight=1)
-        root.columnconfigure(0, weight=1)
-
-        header = ttk.Frame(root, style="Root.TFrame")
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="Статистика загрузок", style="Title.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            header,
-            text=source_text or "Отправка в модерку берётся из CRM; публикации — только из склада по статусам «С прилой» и «Продано · с прилой».",
-            style="Muted.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
-
-        controls = ttk.Frame(header, style="Root.TFrame")
-        controls.grid(row=0, column=1, rowspan=2, sticky="e")
-        ttk.Label(controls, text="Период:", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 7))
-        self.month_picker = ttk.Combobox(controls, textvariable=self._month_var, state="readonly", width=22)
-        self.month_picker.pack(side=tk.LEFT)
-        self.month_picker.bind("<<ComboboxSelected>>", lambda _event: self._render())
-
-        self.cards = StatCardsBar(
-            root,
-            [
-                ("uploaded", "Залито"),
-                ("moderation", "В модерку"),
-                ("banned", "В бане"),
-                ("published", "Опубликовано"),
-                ("ban_rate", "Баны / залито"),
-                ("publish_rate", "Публикации / в модерку"),
-            ],
-        )
-        self.cards.grid(row=1, column=0, sticky="ew", pady=(0, 12))
-
-        ratio_card = tk.Frame(
-            root, bg=StyleManager.BG_CARD, highlightthickness=1, highlightbackground=StyleManager.BORDER, padx=16, pady=12
-        )
-        ratio_card.grid(row=2, column=0, sticky="ew", pady=(0, 12))
-        self.ratio_title = tk.Label(
-            ratio_card, text="Соотношение статусов", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT, font=StyleManager.FONT_CARD_TITLE
-        )
-        self.ratio_title.pack(anchor=tk.W)
-        self.ratio_bar = ttk.Progressbar(ratio_card, style="Horizontal.TProgressbar", maximum=100)
-        self.ratio_bar.pack(fill=tk.X, pady=(8, 5))
-        self.ratio_text = tk.Label(
-            ratio_card, text="", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_SMALL, anchor="w"
-        )
-        self.ratio_text.pack(fill=tk.X)
-
-        insight_card = tk.Frame(
-            root, bg=StyleManager.BG_ELEVATED, highlightthickness=1, highlightbackground=StyleManager.BORDER, padx=16, pady=10
-        )
-        insight_card.grid(row=3, column=0, sticky="ew", pady=(0, 12))
-        self.insight_text = tk.Label(
-            insight_card, text="", bg=StyleManager.BG_ELEVATED, fg=StyleManager.TEXT, font=StyleManager.FONT_SMALL,
-            justify=tk.LEFT, anchor="w"
-        )
-        self.insight_text.pack(fill=tk.X)
-
-        notebook = ttk.Notebook(root)
-        notebook.grid(row=5, column=0, sticky="nsew")
-        self.monthly_tree = self._create_table(
-            notebook, "По месяцам", ("month", "uploaded", "moderation", "banned", "published", "ban_rate"),
-            ("Месяц", "Залито", "В модерку", "Бан", "Опубликовано", "Доля банов"),
-        )
-        self.daily_tree = self._create_table(
-            notebook, "По дням", ("day", "uploaded", "moderation", "banned", "published"),
-            ("Дата", "Залито", "В модерку", "Бан", "Опубликовано"),
-        )
-        self.weekly_tree = self._create_table(
-            notebook, "По неделям", ("week", "uploaded", "moderation", "banned", "published"),
-            ("Неделя с", "Залито", "В модерку", "Бан", "Опубликовано"),
-        )
-        self.status_tree = self._create_table(
-            notebook, "Статусы", ("status", "count", "share"),
-            ("Статус CRM", "Количество", "Доля"),
-        )
-        self.funnel_tree = self._create_table(
-            notebook, "Этапы", ("stage", "count", "conversion"),
-            ("Этап / источник", "Приложений", "Доля от отправленных в модерку"),
-        )
-        self.geo_tree = self._create_table(
-            notebook, "GEO и ответственные", ("group", "uploaded", "banned", "published", "ban_rate"),
-            ("GEO / ответственный", "В модерку", "Бан", "Опубликовано", "Доля банов"),
-        )
-        self.geo_bans_tree = self._create_table(
-            notebook, "Баны по GEO", ("geo", "uploaded", "moderation", "banned", "ban_rate", "ban_share"),
-            ("GEO", "Залито", "В модерку", "Бан", "Бан-рейт", "Доля всех банов"),
-        )
-        self.problem_tree = self._create_table(
-            notebook, "Требуют внимания", ("id", "geo", "status", "age", "reason"),
-            ("Консоль", "GEO", "Статус", "Дней с заливки", "Причина"),
-        )
-        self.problem_tree.bind("<Double-1>", self._open_problem)
-        chart_frame = ttk.Frame(notebook, style="Card.TFrame", padding=12)
-        notebook.add(chart_frame, text="Динамика")
-        chart_frame.rowconfigure(1, weight=1)
-        chart_frame.columnconfigure(0, weight=1)
-        ttk.Label(chart_frame, text="Отправлено в модерку / баны / публикации по дням выбранного периода", style="CardMuted.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
-        self.trend_canvas = tk.Canvas(chart_frame, bg=StyleManager.BG_CARD, highlightthickness=0)
-        self.trend_canvas.grid(row=1, column=0, sticky="nsew")
-        self.trend_canvas.bind(
-            "<Configure>",
-            lambda _event: self._draw_trend([*self._selected_records(), *self._selected_publications()]),
-        )
-
-        self._set_months()
-        self._render()
-
-    def _create_table(
-        self, notebook: ttk.Notebook, tab_name: str, columns: tuple[str, ...], titles: tuple[str, ...]
-    ) -> ttk.Treeview:
-        frame = ttk.Frame(notebook, style="Card.TFrame", padding=12)
-        notebook.add(frame, text=tab_name)
-        frame.rowconfigure(0, weight=1)
-        frame.columnconfigure(0, weight=1)
-        tree = ttk.Treeview(frame, columns=columns, show="headings")
-        for index, (column, title) in enumerate(zip(columns, titles)):
-            tree.heading(column, text=title)
-            tree.column(column, anchor=tk.W if index == 0 else tk.CENTER, width=220 if index == 0 else 130, stretch=index == 0)
-        scrollbar = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        tree.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        return tree
-
-    def _set_months(self) -> None:
-        keys = sorted(
-            {
-                *(_month_key(record["uploaded_on"]) for record in self.records),
-                *(_month_key(self._period_date(record)) for record in [*self.records, *self.publications] if self._period_date(record)),
-            },
-            reverse=True,
-        )
-        options = ["Все месяцы", *[_month_title(key) for key in keys]]
-        self._month_to_key = {title: key for title, key in zip(options[1:], keys)}
-        self.month_picker.configure(values=options)
-        self._month_var.set(options[0] if options else "Все месяцы")
-
-    @staticmethod
-    def _classify(record: dict[str, object]) -> str:
-        return str(record.get("outcome") or "Другое")
-
-    def _selected_records(self) -> list[dict[str, object]]:
-        key = self._month_to_key.get(self._month_var.get())
-        return [record for record in self.records if self._period_date(record) and (not key or _month_key(self._period_date(record)) == key)]
-
-    def _selected_uploads(self) -> list[dict[str, object]]:
-        key = self._month_to_key.get(self._month_var.get())
-        return [record for record in self.records if not key or _month_key(record["uploaded_on"]) == key]
-
-    def _selected_publications(self) -> list[dict[str, object]]:
-        key = self._month_to_key.get(self._month_var.get())
-        return [
-            record
-            for record in self.publications
-            if not key or (self._period_date(record) and _month_key(self._period_date(record)) == key)
-        ]
-
-    @staticmethod
-    def _period_date(record: dict[str, object]) -> date | None:
-        value = record.get("moderation_on") if record.get("source", "upload") != "warehouse" else record.get("uploaded_on")
-        return value if isinstance(value, date) else None
-
-    @staticmethod
-    def _replace(tree: ttk.Treeview, rows: list[tuple[object, ...]]) -> None:
-        tree.delete(*tree.get_children())
-        for row in rows:
-            tree.insert("", tk.END, values=row)
-
-    def _open_problem(self, _event=None) -> None:
-        selection = self.problem_tree.selection()
-        if not selection:
-            return
-        console_id = str(self.problem_tree.item(selection[0], "values")[0])
-        record = next((item for item in self.records if str(item.get("console_id")) == console_id), None)
-        if record and record.get("url"):
-            import webbrowser
-            webbrowser.open(str(record["url"]))
-
-    def _draw_trend(self, records: list[dict[str, object]]) -> None:
-        canvas = self.trend_canvas
-        canvas.delete("all")
-        width, height = canvas.winfo_width(), canvas.winfo_height()
-        if width < 80 or height < 80:
-            return
-        daily: dict[date, Counter] = defaultdict(Counter)
-        for record in records:
-            period_date = self._period_date(record)
-            if period_date:
-                daily[period_date][self._classify(record)] += 1
-        if not daily:
-            canvas.create_text(width / 2, height / 2, text="Нет данных за выбранный период", fill=StyleManager.TEXT_MUTED, font=StyleManager.FONT)
-            return
-        values = sorted(daily.items())
-        maximum = max(sum(counts.values()) for _, counts in values) or 1
-        left, right, top, bottom = 40, width - 20, 20, height - 38
-        canvas.create_line(left, bottom, right, bottom, fill=StyleManager.BORDER)
-        canvas.create_line(left, top, left, bottom, fill=StyleManager.BORDER)
-        colors = (("В модерку", StyleManager.STATUS_INFO, lambda counts: sum(counts.values()) - counts["Опубликовано"]), ("Бан", StyleManager.STATUS_ERR, lambda counts: counts["Бан"]), ("Опубликовано", StyleManager.STATUS_OK, lambda counts: counts["Опубликовано"]))
-        for name, color, getter in colors:
-            points = []
-            for index, (_, counts) in enumerate(values):
-                x = left + (right - left) * index / max(1, len(values) - 1)
-                y = bottom - (bottom - top) * getter(counts) / maximum
-                points.extend((x, y))
-            if len(points) >= 4:
-                canvas.create_line(*points, fill=color, width=2, smooth=True)
-            elif points:
-                canvas.create_oval(points[0] - 3, points[1] - 3, points[0] + 3, points[1] + 3, fill=color, outline="")
-        for index, (name, color, _) in enumerate(colors):
-            x = left + index * 130
-            canvas.create_rectangle(x, height - 20, x + 9, height - 11, fill=color, outline="")
-            canvas.create_text(x + 15, height - 15, text=name, fill=StyleManager.TEXT_MUTED, anchor="w", font=StyleManager.FONT_SMALL)
-
-    def _render(self) -> None:
-        selected = self._selected_records()
-        selected_uploads = self._selected_uploads()
-        selected_publications = self._selected_publications()
-        outcomes = Counter(self._classify(record) for record in selected)
-        total = len(selected)
-        banned = sum(self._classify(record) == "Бан" for record in selected_uploads)
-        published = len(selected_publications)
-        outcomes["Опубликовано"] = published
-        self.cards.set_values(
-            {
-                "uploaded": len(selected_uploads),
-                "moderation": total,
-                "banned": banned,
-                "published": published,
-                "ban_rate": f"{banned / len(selected_uploads):.0%}" if selected_uploads else "—",
-                "publish_rate": f"{published / total:.0%}" if total else "—",
-            }
-        )
-        decided = banned + published
-        self.ratio_bar.configure(value=(published / decided * 100) if decided else 0)
-        self.ratio_text.configure(
-            text=(
-                f"На складе с приложением: {published} · Бан в app-upload-consoles: {banned}. "
-                f"Это сравнение двух реестров, не конверсия одной и той же консоли."
-                if decided
-                else "Нет публикаций на складе и банов среди отправленных в модерку."
-            )
-        )
-        today = date.today()
-        today_count = sum(self._period_date(record) == today for record in self.records)
-        week_count = sum(
-            bool(self._period_date(record) and self._period_date(record) >= today - timedelta(days=6))
-            for record in self.records
-        )
-        month_count = sum(
-            bool(self._period_date(record) and self._period_date(record) >= today - timedelta(days=29))
-            for record in self.records
-        )
-        moderation_times = [
-            (record["moderation_on"] - record["uploaded_on"]).days
-            for record in selected
-            if isinstance(record.get("moderation_on"), date) and record["moderation_on"] >= record["uploaded_on"]
-        ]
-        average = f"{sum(moderation_times) / len(moderation_times):.1f} дн." if moderation_times else "нет данных"
-        self.insight_text.configure(
-            text=(
-                f"В модерку: сегодня {today_count} · 7 дней {week_count} · 30 дней {month_count}   |   "
-                f"Среднее до модерации: {average}   |   Прогноз публикаций появится, когда CRM свяжет записи двух реестров."
-            )
-        )
-
-        monthly: dict[str, Counter] = defaultdict(Counter)
-        monthly_uploads: Counter = Counter()
-        for record in self.records:
-            monthly_uploads[_month_key(record["uploaded_on"])] += 1
-        for record in self.records:
-            period_date = self._period_date(record)
-            if period_date:
-                monthly[_month_key(period_date)][self._classify(record)] += 1
-        for record in self.publications:
-            if isinstance(record.get("uploaded_on"), date):
-                monthly[_month_key(record["uploaded_on"])]["Опубликовано"] += 1
-        self._replace(
-            self.monthly_tree,
-            [
-                (
-                    _month_title(key), monthly_uploads[key], sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"],
-                    f"{counts['Бан'] / (sum(counts.values()) - counts['Опубликовано']):.0%}" if sum(counts.values()) > counts["Опубликовано"] else "—",
-                )
-                for key, counts in sorted({**monthly, **{key: monthly[key] for key in monthly_uploads}}.items(), reverse=True)
-            ],
-        )
-
-        daily: dict[date, Counter] = defaultdict(Counter)
-        weekly: dict[date, Counter] = defaultdict(Counter)
-        daily_uploads: Counter = Counter(record["uploaded_on"] for record in selected_uploads)
-        weekly_uploads: Counter = Counter(_week_start(record["uploaded_on"]) for record in selected_uploads)
-        for record in selected:
-            value = self._period_date(record)
-            outcome = self._classify(record)
-            if value:
-                daily[value][outcome] += 1
-                weekly[_week_start(value)][outcome] += 1
-        for record in selected_publications:
-            value = record["uploaded_on"]
-            if not isinstance(value, date):
-                continue
-            daily[value]["Опубликовано"] += 1
-            weekly[_week_start(value)]["Опубликовано"] += 1
-        self._replace(
-            self.daily_tree,
-            [
-                (value.strftime("%d.%m.%Y"), daily_uploads[value], sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"])
-                for value, counts in sorted({**daily, **{key: daily[key] for key in daily_uploads}}.items(), reverse=True)
-            ],
-        )
-        self._replace(
-            self.weekly_tree,
-            [
-                (value.strftime("%d.%m.%Y"), weekly_uploads[value], sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"])
-                for value, counts in sorted({**weekly, **{key: weekly[key] for key in weekly_uploads}}.items(), reverse=True)
-            ],
-        )
-        self._replace(
-            self.status_tree,
-            [
-                (status, count, f"{count / total:.0%}" if total else "—")
-                for status, count in Counter(str(record.get("status") or "Без статуса") for record in selected).most_common()
-            ],
-        )
-        funnel_order = ("В модерку", "На модерации", "В публикацию", "Опубликовано", "Бан", "Апелляция")
-        funnel_counts = Counter(self._classify(record) for record in selected)
-        funnel_counts["Опубликовано"] = published
-        self._replace(
-            self.funnel_tree,
-            [(stage, total if stage == "В модерку" else funnel_counts[stage], f"{(total if stage == 'В модерку' else funnel_counts[stage]) / total:.0%}" if total else "—") for stage in funnel_order],
-        )
-        grouped: dict[str, Counter] = defaultdict(Counter)
-        for record in selected:
-            for label in (f"GEO: {record.get('geo') or '—'}", f"Ответственный: {record.get('responsible') or 'Не назначен'}"):
-                grouped[label][self._classify(record)] += 1
-        for record in selected_publications:
-            for label in (f"GEO: {record.get('geo') or '—'}", f"Ответственный: {record.get('responsible') or 'Не назначен'}"):
-                grouped[label]["Опубликовано"] += 1
-        self._replace(
-            self.geo_tree,
-            [
-                (label, sum(counts.values()) - counts["Опубликовано"], counts["Бан"], counts["Опубликовано"], f"{counts['Бан'] / (sum(counts.values()) - counts['Опубликовано']):.0%}" if sum(counts.values()) > counts["Опубликовано"] else "—")
-                for label, counts in sorted(grouped.items(), key=lambda item: (-sum(item[1].values()), item[0]))
-            ],
-        )
-        geo_bans: dict[str, Counter] = defaultdict(Counter)
-        for record in selected_uploads:
-            counts = geo_bans[str(record.get("geo") or "—")]
-            counts["uploads"] += 1
-            if self._classify(record) == "Бан":
-                counts["banned"] += 1
-        for record in selected:
-            geo_bans[str(record.get("geo") or "—")]["moderation"] += 1
-        self._replace(
-            self.geo_bans_tree,
-            [
-                (
-                    geo,
-                    counts["uploads"],
-                    counts["moderation"],
-                    counts["banned"],
-                    f"{counts['banned'] / counts['uploads']:.0%}" if counts["uploads"] else "—",
-                    f"{counts['banned'] / banned:.0%}" if banned else "—",
-                )
-                for geo, counts in sorted(
-                    geo_bans.items(),
-                    key=lambda item: (
-                        -(item[1]["banned"] / item[1]["uploads"]) if item[1]["uploads"] else 0,
-                        -item[1]["banned"],
-                        item[0],
-                    ),
-                )
-            ],
-        )
-        problems = []
-        for record in selected:
-            age = (today - record["uploaded_on"]).days
-            outcome = self._classify(record)
-            reason = ""
-            if outcome == "Апелляция":
-                reason = "Апелляция требует контроля"
-            elif outcome in ("На модерации", "В публикацию", "Другое") and age >= 7:
-                reason = "Нет финального статуса более 7 дней"
-            if reason:
-                problems.append((str(record["console_id"]), str(record.get("geo") or "—"), str(record.get("status") or "—"), age, reason))
-        self._replace(self.problem_tree, sorted(problems, key=lambda item: item[3], reverse=True))
-        self._draw_trend([*selected, *selected_publications])
+        panel = UploadStatisticsPanel(self, dashboard, source_text=source_text)
+        panel.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)

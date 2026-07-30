@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { bool, normalizeConfig, textRx, validateConfig } from '../src/common.mjs';
+import { bool, browserProvider, normalizeConfig, textRx, validateConfig } from '../src/common.mjs';
 
 function minimalConfig() {
   return {
@@ -61,5 +61,39 @@ test('validateConfig accepts a safe minimal config', () => {
 test('validateConfig rejects missing Play Console ids', () => {
   const config = normalizeConfig({ ...minimalConfig(), developerId: '', appId: 'abc' }, 'automation_config.json');
   assert.throws(() => validateConfig(config), /developerId/);
+});
+
+test('browserProvider prefers job config over stale env', () => {
+  const previous = process.env.BROWSER_PROVIDER;
+  process.env.BROWSER_PROVIDER = 'dolphin';
+  try {
+    assert.equal(
+      browserProvider({ browserProvider: 'octo', uuid: '544b8f4cd78c4ce196b3a3bf54610a49' }),
+      'octo',
+    );
+    assert.equal(browserProvider({ uuid: '544b8f4cd78c4ce196b3a3bf54610a49' }), 'octo');
+    assert.equal(browserProvider({ uuid: '825785279' }), 'dolphin');
+    assert.equal(browserProvider({ profile: 'DOLF_LV_01' }), 'dolphin');
+    assert.equal(browserProvider({ browserProvider: 'dolphin', uuid: '544b8f4cd78c4ce196b3a3bf54610a49' }), 'dolphin');
+  } finally {
+    if (previous === undefined) delete process.env.BROWSER_PROVIDER;
+    else process.env.BROWSER_PROVIDER = previous;
+  }
+});
+
+test('normalizeConfig locks browserProvider from uuid', () => {
+  const previous = process.env.BROWSER_PROVIDER;
+  process.env.BROWSER_PROVIDER = 'dolphin';
+  try {
+    const config = normalizeConfig({
+      ...minimalConfig(),
+      uuid: '544b8f4cd78c4ce196b3a3bf54610a49',
+      profile: 'OLD_UK_15.06.2026.24',
+    }, 'automation_config.json');
+    assert.equal(config.browserProvider, 'octo');
+  } finally {
+    if (previous === undefined) delete process.env.BROWSER_PROVIDER;
+    else process.env.BROWSER_PROVIDER = previous;
+  }
 });
 

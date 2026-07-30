@@ -17,5 +17,10 @@
     "https://app.octobrowser-mirror1.com/api/v2/automation",
     "https://app.octobrowser-mirror1.net/api/v2/automation",
     "https://app.octobrowser-mirror1.org/api/v2/automation"
-  ]
+  ],
+  "dolphin_command_template": "",
+  "dolphin_local_api": "http://127.0.0.1:3001/v1.0",
+  "dolphin_id_by_profile": {},
+  "dolphin_api_token": "",
+  "dolphin_cloud_api_base": "https://dolphin-anty-api.com"
 }

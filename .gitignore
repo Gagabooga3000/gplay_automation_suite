@@ -2,6 +2,7 @@ node_modules/
 .venv/
 .env
 site_config.json
+config.json
 automation_config.json
 automation_config_*.json
 logs/*
@@ -14,3 +15,10 @@ __pycache__/
 gplay_automation_suite_v0_2/
 2026-07-07_17-51-26_gplay-app-content-flow/
 data/statistics_cache.sqlite3
+data/telegram.session
+data/telegram_config.json
+data/ui_prefs.json
+data/ui_state.json
+data/report_draft.json
+debug_*.html
+_eff_preset_*.html

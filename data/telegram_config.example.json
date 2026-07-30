@@ -1,0 +1,15 @@
+{
+  "api_id": "",
+  "api_hash": "",
+  "phone": "",
+  "chat_id": "",
+  "employee_name": "",
+  "work_format": "офис",
+  "proxy_enabled": false,
+  "proxy_type": "mtproto",
+  "proxy_host": "",
+  "proxy_port": "",
+  "proxy_secret": "",
+  "proxy_user": "",
+  "proxy_pass": ""
+}
