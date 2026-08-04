@@ -13,6 +13,7 @@ from .theme import SoftButton, StyleManager
 NAV_ITEMS = (
     ("dashboard", "Дашборд", "dashboard"),
     ("consoles", "Консоли", "consoles"),
+    ("farm", "Фарм", "farm"),
     ("statistics", "Статистика", "statistics"),
     ("automation", "Автоматизация", "automation"),
     ("report", "Отчёт", "report"),
@@ -282,18 +283,25 @@ class TopBar(tk.Frame):
         self._context = key
         if key == "consoles":
             self.load_button.configure(text="Загрузить с сайта", style="Secondary.TButton", command=self.app.start_load)
-            self.check_button.configure(text="Проверить выбранные", style="Primary.TButton")
+            self.check_button.configure(
+                text="Проверить выбранные", style="Primary.TButton", command=self.app.start_check
+            )
+        elif key == "farm":
+            self.load_button.configure(text="Загрузить фарм", style="Secondary.TButton", command=self.app.start_load_farm)
+            self.check_button.configure(
+                text="Открыть с расширением", style="Primary.TButton", command=self.app.start_open_farm
+            )
         elif key == "statistics":
             self.load_button.configure(
                 text="Обновить статистику", style="Secondary.TButton", command=self.app.start_load_statistics
             )
-            self.check_button.configure(text="Проверить все", style="Primary.TButton")
+            self.check_button.configure(text="Проверить все", style="Primary.TButton", command=self.app.start_check)
         elif key == "import":
             self.load_button.configure(text="Импорт CSV", style="Secondary.TButton", command=self.app.import_from_csv)
-            self.check_button.configure(text="Проверить все", style="Primary.TButton")
+            self.check_button.configure(text="Проверить все", style="Primary.TButton", command=self.app.start_check)
         else:
             self.load_button.configure(text="Загрузить с сайта", style="Secondary.TButton", command=self.app.start_load)
-            self.check_button.configure(text="Проверить все", style="Primary.TButton")
+            self.check_button.configure(text="Проверить все", style="Primary.TButton", command=self.app.start_check)
 
     def _show_more(self) -> None:
         from tkinter import messagebox

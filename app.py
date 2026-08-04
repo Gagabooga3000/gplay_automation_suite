@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import os
 import csv
 import webbrowser
@@ -24,6 +25,7 @@ from bs4 import BeautifulSoup
 from services.antidetect import (
     BROWSER_DOLPHIN,
     BROWSER_OCTO,
+    QUICK_SITE_URLS,
     browser_label,
     clear_dolphin_cdp_env,
     detect_browser_type,
@@ -36,6 +38,7 @@ from services.antidetect import (
     normalize_browser_type,
     normalize_profile_id,
     open_console_in_dolphin,
+    open_quick_sites_in_running_profile,
     read_dolphin_cdp_env,
 )
 from services.console_list import sync_console_panels, targets_to_rows
@@ -44,12 +47,14 @@ from services.parsers import (
     UUID_RE,
     classify_upload_outcome,
     count_uploads_in_window,
+    extract_crm_account_credentials,
     is_blocked_status,
     normalize_status,
     normalize_timestamp,
     normalize_uuid,
     parse_crm_upload_date,
     parse_play_console_url,
+    parse_play_developer_id,
 )
 from ui.theme import SoftButton, StyleManager, ToastNotification
 from ui.dashboard import DashboardAnalytics, DashboardList, StatCardsBar
@@ -83,6 +88,10 @@ class Config:
     dolphin_id_by_profile: dict[str, str] | None = None
     dolphin_api_token: str = ""
     dolphin_cloud_api_base: str = "https://dolphin-anty-api.com"
+    registration_consoles_url: str = "https://farm.farmchel.org/admin/registration-consoles"
+    crm_api_base: str = "https://farm.farmchel.org"
+    crm_integration_token: str = ""
+    onboarding_extension_path: str = ""
 
 
 @dataclass
@@ -103,6 +112,10 @@ class CheckTarget:
     moderation_sent_at: str = ""
     last_checked_at: str = ""
     browser_type: str = BROWSER_OCTO
+    password: str = ""
+    two_fa: str = ""
+    developer_id: str = ""
+    login_email: str = ""
 
 
 @dataclass
@@ -250,6 +263,13 @@ def load_config() -> Config:
         dolphin_id_by_profile=data.get("dolphin_id_by_profile", {}) or {},
         dolphin_api_token=data.get("dolphin_api_token", ""),
         dolphin_cloud_api_base=data.get("dolphin_cloud_api_base", "https://dolphin-anty-api.com"),
+        registration_consoles_url=str(
+            data.get("registration_consoles_url")
+            or "https://farm.farmchel.org/admin/registration-consoles"
+        ).strip(),
+        crm_api_base=str(data.get("crm_api_base") or "https://farm.farmchel.org").strip(),
+        crm_integration_token=str(data.get("crm_integration_token") or "").strip(),
+        onboarding_extension_path=str(data.get("onboarding_extension_path") or "").strip(),
     )
 
 
@@ -560,9 +580,22 @@ def enrich_targets_with_uuid(session: requests.Session, page_html: str, page_url
                 target.uuid = preferred_id
             else:
                 target.uuid = extract_profile_id_from_console_page(detail_html, target.browser_type)
+
+            creds = extract_crm_account_credentials(detail_html)
+            if creds.get("password"):
+                target.password = creds["password"]
+            if creds.get("two_fa"):
+                target.two_fa = creds["two_fa"]
+            if creds.get("login_email"):
+                target.login_email = creds["login_email"]
+            developer_id = creds.get("developer_id") or parse_play_developer_id(target.url)
+            if developer_id:
+                target.developer_id = developer_id
         except Exception:
             if not target.uuid or target.uuid == "—":
                 target.uuid = "—"
+        if not target.developer_id:
+            target.developer_id = parse_play_developer_id(target.url)
 
 
 def _octo_local_base(local_api: str) -> str:
@@ -585,9 +618,29 @@ def _octo_active_profile(local_api: str, uuid: str) -> dict | None:
     return None
 
 
-def open_console_in_octo(target: CheckTarget, command_template: str, local_api: str) -> tuple[bool, str]:
+def _octo_stop_profile(local_api: str, uuid: str) -> None:
+    try:
+        requests.post(
+            f"{_octo_local_base(local_api)}/api/profiles/stop",
+            json={"uuid": uuid},
+            timeout=30,
+        )
+    except requests.RequestException:
+        pass
+
+
+def open_console_in_octo(
+    target: CheckTarget,
+    command_template: str,
+    local_api: str,
+    *,
+    flags: list[str] | None = None,
+    force_restart: bool = False,
+) -> tuple[bool, str]:
     if target.uuid == "—":
         return False, "UUID не найден"
+
+    start_flags = [str(flag) for flag in (flags or []) if str(flag).strip()]
 
     try:
         if command_template:
@@ -596,11 +649,16 @@ def open_console_in_octo(target: CheckTarget, command_template: str, local_api: 
             return True, "Открыто в Octo"
 
         active = _octo_active_profile(local_api, target.uuid)
+        if active and force_restart:
+            _octo_stop_profile(local_api, target.uuid)
+            time.sleep(1.5)
+            active = None
         if active:
             port = active.get("debug_port")
+            note = " (без перезапуска — флаги расширения не применены)" if start_flags else ""
             if port:
-                return True, f"Уже запущено в Octo (port {port})"
-            return True, "Уже запущено в Octo"
+                return True, f"Уже запущено в Octo (port {port}){note}"
+            return True, f"Уже запущено в Octo{note}"
 
         response = requests.post(
             local_api,
@@ -609,7 +667,7 @@ def open_console_in_octo(target: CheckTarget, command_template: str, local_api: 
                 "headless": False,
                 "debug_port": True,
                 "only_local": True,
-                "flags": [],
+                "flags": start_flags,
                 "timeout": 120,
             },
             timeout=125,
@@ -624,6 +682,16 @@ def open_console_in_octo(target: CheckTarget, command_template: str, local_api: 
             code = str(data.get("code") or "")
             error_text = str(data.get("error") or data.get("message") or response.text or response.reason)
             if "already_started" in code or "already started" in error_text.lower():
+                if force_restart:
+                    _octo_stop_profile(local_api, target.uuid)
+                    time.sleep(1.5)
+                    return open_console_in_octo(
+                        target,
+                        command_template,
+                        local_api,
+                        flags=start_flags,
+                        force_restart=False,
+                    )
                 return True, "Уже запущено в Octo"
             return False, f"Octo API: {error_text}"
 
@@ -633,18 +701,35 @@ def open_console_in_octo(target: CheckTarget, command_template: str, local_api: 
                 return True, "Уже запущено в Octo"
             return False, f"Octo API: {error_text}"
         debug_port = data.get("debug_port")
-        return True, f"Запущено в Octo (port {debug_port})" if debug_port else "Запущено в Octo"
+        ext_note = " + расширение" if start_flags else ""
+        return True, (
+            f"Запущено в Octo (port {debug_port}){ext_note}" if debug_port else f"Запущено в Octo{ext_note}"
+        )
     except requests.RequestException as error:
         return False, f"Octo API недоступен: {error}"
     except Exception as error:
         return False, f"Ошибка: {error}"
 
 
-def open_console_in_browser(target: CheckTarget, config: Config, *, force_start: bool = True) -> tuple[bool, str]:
+def open_console_in_browser(
+    target: CheckTarget,
+    config: Config,
+    *,
+    force_start: bool = True,
+    extension_path: str = "",
+) -> tuple[bool, str]:
+    from services.antidetect import chromium_load_extension_flags, resolve_onboarding_extension_path
+
     provider = normalize_browser_type(getattr(target, "browser_type", BROWSER_OCTO))
     target.browser_type = provider
+    resolved_ext = resolve_onboarding_extension_path(
+        extension_path or getattr(config, "onboarding_extension_path", "") or ""
+    )
+    start_flags = chromium_load_extension_flags(resolved_ext) if resolved_ext else []
+
     if provider == BROWSER_DOLPHIN:
         # force_start: always hit Dolphin Local API — never trust a zombie CDP in .env.
+        # Dolphin Local API has no reliable --load-extension; extension must be on the profile.
         return open_console_in_dolphin(
             target.uuid,
             local_api=config.dolphin_local_api,
@@ -655,7 +740,13 @@ def open_console_in_browser(target: CheckTarget, config: Config, *, force_start:
             automation=True,
             force_start=force_start,
         )
-    return open_console_in_octo(target, config.octo_command_template, config.octo_local_api)
+    return open_console_in_octo(
+        target,
+        config.octo_command_template,
+        config.octo_local_api,
+        flags=start_flags,
+        force_restart=bool(force_start and start_flags),
+    )
 
 
 def resolve_target_uuid(target: CheckTarget, config: Config) -> str:
@@ -920,6 +1011,7 @@ def parse_consoles(html_text: str, blocked_statuses: list[str]) -> list[CheckTar
                 uploaded_at=uploaded_at,
                 moderation_sent_at=moderation_sent_at,
                 browser_type=browser_type,
+                developer_id=parse_play_developer_id(link),
             )
         )
 
@@ -1345,6 +1437,7 @@ class AppChecker(tk.Tk):
         self.minsize(1280, 800)
 
         self._targets: list[CheckTarget] = []
+        self._farm_targets: list = []
         self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._is_busy = False
         self._automation_running = False
@@ -1652,6 +1745,9 @@ class AppChecker(tk.Tk):
         SoftButton(bulk, text="Открыть профиль", style="Ghost.TButton", command=self.start_open_octo).pack(
             side=tk.LEFT, padx=(gap, 0)
         )
+        SoftButton(bulk, text="В тестовый", style="Accent.TButton", command=self.mark_selected_sent_to_test).pack(
+            side=tk.LEFT, padx=(gap, 0)
+        )
         SoftButton(bulk, text="Удалить", style="Danger.TButton", command=self.clear_all).pack(side=tk.LEFT, padx=(gap, 0))
 
         self._consoles_split = ttk.Panedwindow(consoles, orient=tk.VERTICAL)
@@ -1691,7 +1787,7 @@ class AppChecker(tk.Tk):
             top_pane, padx=10, pady=10, elevated=True, radius=StyleManager.RADIUS_MEDIUM
         )
         self._console_detail.grid(row=0, column=1, sticky="nsew")
-        self._console_detail.configure(width=270)
+        self._console_detail.configure(width=300)
         self._console_detail.grid_propagate(False)
 
         from ui.components import StatusBadge
@@ -1724,7 +1820,7 @@ class AppChecker(tk.Tk):
             fg=StyleManager.TEXT,
             font=(StyleManager.FONT_FAMILY, 12, "bold"),
             anchor="w",
-            wraplength=230,
+            wraplength=260,
         )
         self._detail_title.pack(fill=tk.X)
         self._detail_badge = StatusBadge(self._detail_content, text="", kind="muted", bg=StyleManager.BG_CARD)
@@ -1732,16 +1828,26 @@ class AppChecker(tk.Tk):
         self._detail_status = tk.Label(
             self._detail_content, text="", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED, font=StyleManager.FONT_TINY
         )
+        # Status is shown in the badge — keep label for compatibility, do not pack.
         self._detail_fields = tk.Frame(self._detail_content, bg=StyleManager.BG_CARD)
         self._detail_fields.pack(fill=tk.X)
         self._detail_field_vars: dict[str, tk.Label] = {}
+        self._detail_secrets: dict[str, str] = {
+            "uuid": "",
+            "password": "",
+            "two_fa": "",
+            "two_fa_secret": "",
+            "developer_id": "",
+        }
+        self._detail_totp_job: str | None = None
+        copyable_fields = {"uuid", "password", "two_fa", "developer_id"}
         for key, label in (
             ("browser", "Браузер"),
             ("uuid", "Profile ID"),
-            ("region", "GEO"),
+            ("password", "Пароль"),
+            ("two_fa", "2FA код"),
+            ("developer_id", "Dev ID"),
             ("octo", "Запуск"),
-            ("checked", "Проверено"),
-            ("url", "URL"),
         ):
             row = tk.Frame(self._detail_fields, bg=StyleManager.BG_CARD)
             row.pack(fill=tk.X, pady=1)
@@ -1761,18 +1867,29 @@ class AppChecker(tk.Tk):
                 fg=StyleManager.TEXT_SECONDARY,
                 font=StyleManager.FONT_SMALL,
                 anchor="w",
-                wraplength=140,
+                wraplength=150,
                 justify=tk.LEFT,
             )
             value.pack(side=tk.LEFT, fill=tk.X, expand=True)
             self._detail_field_vars[key] = value
-            if key == "uuid":
-                SoftButton(row, text="⧉", style="Ghost.TButton", command=self._copy_detail_uuid, width=3).pack(
-                    side=tk.RIGHT
-                )
+            if key in copyable_fields:
+                SoftButton(
+                    row,
+                    text="⧉",
+                    style="Ghost.TButton",
+                    command=lambda field=key: self._copy_detail_field(field),
+                    width=3,
+                ).pack(side=tk.RIGHT)
+
+        SoftButton(
+            self._detail_content,
+            text="Скопировать UUID · 2FA · пароль",
+            style="Secondary.TButton",
+            command=self._copy_detail_secrets_bundle,
+        ).pack(fill=tk.X, pady=(6, 0))
 
         self._detail_tags = tk.Frame(self._detail_content, bg=StyleManager.BG_CARD)
-        self._detail_tags.pack(fill=tk.X, pady=(6, 0))
+        self._detail_tags.pack(fill=tk.X, pady=(4, 0))
         self._detail_activity = tk.Label(
             self._detail_content,
             text="",
@@ -1781,14 +1898,23 @@ class AppChecker(tk.Tk):
             font=StyleManager.FONT_TINY,
             justify=tk.LEFT,
             anchor="nw",
-            wraplength=230,
+            wraplength=260,
         )
-        self._detail_activity.pack(fill=tk.X, pady=(4, 0))
+        self._detail_activity.pack(fill=tk.X, pady=(2, 0))
         self._detail_body = tk.Label(self._detail_content, text="", bg=StyleManager.BG_CARD, fg=StyleManager.TEXT_MUTED)
 
         actions = tk.Frame(self._detail_content, bg=StyleManager.BG_CARD)
         actions.pack(fill=tk.X, pady=(8, 0), side=tk.BOTTOM)
         SoftButton(actions, text="Открыть профиль", style="Accent.TButton", command=self.start_open_octo).pack(
+            fill=tk.X, pady=(0, 4)
+        )
+        SoftButton(actions, text="Открыть сайты", style="Secondary.TButton", command=self.start_open_quick_sites).pack(
+            fill=tk.X, pady=(0, 4)
+        )
+        SoftButton(actions, text="В тестовый", style="Accent.TButton", command=self.mark_selected_sent_to_test).pack(
+            fill=tk.X, pady=(0, 4)
+        )
+        SoftButton(actions, text="Вернуть из тестового", style="Ghost.TButton", command=self.clear_selected_test_status).pack(
             fill=tk.X, pady=(0, 4)
         )
         SoftButton(actions, text="Проверить", style="Secondary.TButton", command=self.start_check).pack(fill=tk.X)
@@ -1848,6 +1974,49 @@ class AppChecker(tk.Tk):
                 pass
 
         self.after(80, _init_consoles_sash)
+
+        # ── Farm (registration-consoles) ─────────────────────────────
+        from ui.pages.farm_page import FarmList
+
+        farm_page = ttk.Frame(self.page_host, style="Root.TFrame")
+        farm_page.grid(row=0, column=0, sticky="nsew")
+        farm_page.rowconfigure(1, weight=1)
+        farm_page.columnconfigure(0, weight=1)
+        self._pages["farm"] = farm_page
+
+        farm_bulk = StyleManager.card_frame(
+            farm_page, padx=10, pady=6, radius=StyleManager.RADIUS_MEDIUM, shrink=True
+        )
+        farm_bulk.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self._farm_selected_label = tk.Label(
+            farm_bulk,
+            text="Выбрано: 0 · Фарм: 0",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT_SECONDARY,
+            font=StyleManager.FONT_SMALL,
+        )
+        self._farm_selected_label.pack(side=tk.LEFT)
+        SoftButton(farm_bulk, text="Загрузить фарм", style="Primary.TButton", command=self.start_load_farm).pack(
+            side=tk.LEFT, padx=(10, 0)
+        )
+        SoftButton(
+            farm_bulk,
+            text="Открыть с расширением",
+            style="Accent.TButton",
+            command=self.start_open_farm,
+        ).pack(side=tk.LEFT, padx=(gap, 0))
+
+        farm_card = StyleManager.card_frame(farm_page, padx=10, pady=8, radius=StyleManager.RADIUS_MEDIUM)
+        farm_card.grid(row=1, column=0, sticky="nsew")
+        farm_card.rowconfigure(0, weight=1)
+        farm_card.columnconfigure(0, weight=1)
+        self.farm_panel = FarmList(
+            farm_card,
+            on_check_change=self._refresh_farm_bulk_label,
+            on_load=self.start_load_farm,
+            icons=self._icons,
+        )
+        self.farm_panel.grid(row=0, column=0, sticky="nsew")
 
         # ── Statistics ──────────────────────────────────────────────
         statistics_page = ttk.Frame(self.page_host, style="Root.TFrame")
@@ -2221,6 +2390,10 @@ class AppChecker(tk.Tk):
                 moderation_sent_at=local.moderation_sent_at,
                 last_checked_at=local.last_checked_at,
                 browser_type=getattr(local, "browser_type", BROWSER_OCTO) or BROWSER_OCTO,
+                password=getattr(local, "password", "") or "",
+                two_fa=getattr(local, "two_fa", "") or "",
+                developer_id=getattr(local, "developer_id", "") or "",
+                login_email=getattr(local, "login_email", "") or "",
             )
             if sync_statuses:
                 if policy == "local_wins":
@@ -2247,6 +2420,26 @@ class AppChecker(tk.Tk):
             if remote_browser:
                 if policy != "local_wins" or not getattr(updated, "browser_type", ""):
                     updated.browser_type = remote_browser
+            if policy != "local_wins":
+                if getattr(remote_target, "password", ""):
+                    updated.password = remote_target.password
+                if getattr(remote_target, "two_fa", ""):
+                    updated.two_fa = remote_target.two_fa
+                if getattr(remote_target, "developer_id", ""):
+                    updated.developer_id = remote_target.developer_id
+                if getattr(remote_target, "login_email", ""):
+                    updated.login_email = remote_target.login_email
+            else:
+                if not updated.password and getattr(remote_target, "password", ""):
+                    updated.password = remote_target.password
+                if not updated.two_fa and getattr(remote_target, "two_fa", ""):
+                    updated.two_fa = remote_target.two_fa
+                if not updated.developer_id and getattr(remote_target, "developer_id", ""):
+                    updated.developer_id = remote_target.developer_id
+                if not updated.login_email and getattr(remote_target, "login_email", ""):
+                    updated.login_email = remote_target.login_email
+            if not updated.developer_id:
+                updated.developer_id = parse_play_developer_id(updated.url)
             merged.append(updated)
             stats["updated"] += 1
 
@@ -2508,6 +2701,7 @@ class AppChecker(tk.Tk):
         titles = {
             "dashboard": ("Дашборд", "Мониторинг консолей Google Play и статусов публикаций"),
             "consoles": ("Консоли", "Управление консолями Google Play и их статусами"),
+            "farm": ("Фарм", "Registration consoles — запуск профилей с онбординг-расширением"),
             "statistics": ("Статистика", "CRM-аналитика загрузок, модерации и публикаций"),
             "automation": ("Автоматизация", "Запуск и настройка Google Play automation"),
             "report": ("Отчёт", "Ежедневный отчёт и отправка в Telegram от вашего аккаунта"),
@@ -2559,18 +2753,119 @@ class AppChecker(tk.Tk):
             return
         self._activate_nav(key)
 
+    def _stop_detail_totp_refresh(self) -> None:
+        job = getattr(self, "_detail_totp_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+            self._detail_totp_job = None
+
+    def _current_totp_code(self) -> str:
+        secrets = getattr(self, "_detail_secrets", {}) or {}
+        secret = str(secrets.get("two_fa_secret") or "").strip()
+        if not secret:
+            return ""
+        try:
+            from services.totp import try_generate_totp
+
+            result = try_generate_totp(secret)
+        except Exception:
+            return ""
+        if result is None:
+            return ""
+        code, _valid_for = result
+        secrets["two_fa"] = code
+        return code
+
+    def _refresh_detail_totp_code(self) -> None:
+        """Show live Google Authenticator code (not the raw 2FA secret)."""
+        secrets = getattr(self, "_detail_secrets", {}) or {}
+        secret = str(secrets.get("two_fa_secret") or "").strip()
+        fields = getattr(self, "_detail_field_vars", {})
+        label = fields.get("two_fa")
+        if not secret:
+            secrets["two_fa"] = ""
+            if label is not None:
+                label.configure(text="—", fg=StyleManager.TEXT_SECONDARY)
+            return
+        try:
+            from services.totp import try_generate_totp
+
+            result = try_generate_totp(secret)
+        except Exception:
+            result = None
+        if result is None:
+            secrets["two_fa"] = ""
+            if label is not None:
+                label.configure(text="секрет битый", fg=StyleManager.ACCENT_RED)
+            return
+        code, valid_for = result
+        secrets["two_fa"] = code
+        if label is not None:
+            label.configure(
+                text=f"{code} · {valid_for}s",
+                fg=StyleManager.ACCENT_EMERALD if valid_for > 5 else StyleManager.ACCENT_AMBER,
+            )
+        self._stop_detail_totp_refresh()
+        self._detail_totp_job = self.after(1000, self._refresh_detail_totp_code)
+
+    def _copy_detail_field(self, field: str) -> None:
+        secrets = getattr(self, "_detail_secrets", {}) or {}
+        if field == "two_fa":
+            value = self._current_totp_code()
+        else:
+            value = str(secrets.get(field) or "").strip()
+        if not value or value == "—":
+            ToastNotification.show(self, "Нечего копировать", kind="warning")
+            return
+        labels = {
+            "uuid": "Profile ID",
+            "password": "Пароль",
+            "two_fa": "2FA код",
+            "developer_id": "Developer ID",
+        }
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(value)
+            ToastNotification.show(self, f"{labels.get(field, field)} скопирован", kind="success")
+        except Exception:
+            ToastNotification.show(self, "Не удалось скопировать", kind="error")
+
     def _copy_detail_uuid(self) -> None:
-        uuid = getattr(self, "_detail_uuid_full", "") or ""
-        if not uuid or uuid == "—":
+        self._copy_detail_field("uuid")
+
+    def _copy_detail_secrets_bundle(self) -> None:
+        secrets = getattr(self, "_detail_secrets", {}) or {}
+        totp_code = self._current_totp_code()
+        parts = []
+        uuid = str(secrets.get("uuid") or "").strip()
+        password = str(secrets.get("password") or "").strip()
+        if uuid and uuid != "—":
+            parts.append(f"UUID: {uuid}")
+        if totp_code:
+            parts.append(f"2FA: {totp_code}")
+        if password and password != "—":
+            parts.append(f"Password: {password}")
+        if not parts:
+            ToastNotification.show(self, "Нет UUID / 2FA / пароля для копирования", kind="warning")
             return
         try:
             self.clipboard_clear()
-            self.clipboard_append(uuid)
-            from ui.theme import ToastNotification
-
-            ToastNotification.show(self, "UUID скопирован", kind="success")
+            self.clipboard_append("\n".join(parts))
+            ToastNotification.show(self, "UUID · 2FA · пароль скопированы", kind="success")
         except Exception:
-            pass
+            ToastNotification.show(self, "Не удалось скопировать", kind="error")
+
+    @staticmethod
+    def _mask_secret(value: str, *, keep: int = 4) -> str:
+        text = str(value or "").strip()
+        if not text or text == "—":
+            return "—"
+        if len(text) <= keep:
+            return "•" * len(text)
+        return f"{'•' * max(4, len(text) - keep)}{text[-keep:]}"
 
     def _on_console_row_selected(self, row: dict | None) -> None:
         if not hasattr(self, "_detail_title"):
@@ -2582,12 +2877,21 @@ class AppChecker(tk.Tk):
                 for child in self._detail_tags.winfo_children():
                     child.destroy()
 
+        self._stop_detail_totp_refresh()
+
         if row is None:
             if hasattr(self, "_detail_content"):
                 self._detail_content.pack_forget()
             if hasattr(self, "_detail_empty"):
                 self._detail_empty.pack(fill=tk.BOTH, expand=True)
             self._detail_uuid_full = ""
+            self._detail_secrets = {
+                "uuid": "",
+                "password": "",
+                "two_fa": "",
+                "two_fa_secret": "",
+                "developer_id": "",
+            }
             return
 
         if hasattr(self, "_detail_empty"):
@@ -2598,48 +2902,50 @@ class AppChecker(tk.Tk):
         profile = str(row.get("profile") or "—")
         status = str(row.get("upload_status") or "—")
         uuid = str(row.get("uuid") or "—")
+        password = str(row.get("password") or "")
+        two_fa_secret = str(row.get("two_fa") or "")
+        developer_id = str(row.get("developer_id") or "") or parse_play_developer_id(str(row.get("url") or ""))
         self._detail_uuid_full = uuid
+        self._detail_secrets = {
+            "uuid": "" if uuid == "—" else uuid,
+            "password": password,
+            "two_fa": "",
+            "two_fa_secret": two_fa_secret,
+            "developer_id": developer_id,
+        }
         kind = status_kind_from_text(status)
         self._detail_title.configure(text=profile)
         if hasattr(self, "_detail_badge"):
             self._detail_badge.set_text(status, kind)
-        self._detail_status.configure(text=status)
-
-        region = "—"
-        parts = profile.split("_")
-        if len(parts) >= 2 and len(parts[1]) == 2:
-            region = parts[1]
+        self._detail_status.configure(text="")
 
         fields = getattr(self, "_detail_field_vars", {})
         if "browser" in fields:
             fields["browser"].configure(text=str(row.get("browser") or "Octo"))
         if "uuid" in fields:
             fields["uuid"].configure(text=uuid if len(uuid) <= 22 else f"{uuid[:10]}…{uuid[-8:]}", fg=StyleManager.TEXT_UUID)
-        if "region" in fields:
-            fields["region"].configure(text=region)
+        if "password" in fields:
+            fields["password"].configure(
+                text=self._mask_secret(password) if password else "—",
+                fg=StyleManager.TEXT_SECONDARY,
+            )
+        if "developer_id" in fields:
+            fields["developer_id"].configure(text=developer_id or "—", fg=StyleManager.TEXT_SECONDARY)
         if "octo" in fields:
             fields["octo"].configure(text=str(row.get("octo") or "—"))
-        if "moderation" in fields:
-            fields["moderation"].configure(text=str(row.get("moderation_sent_at") or "—"))
-        if "checked" in fields:
-            fields["checked"].configure(text=str(row.get("last_checked_at") or "—"))
-        if "url" in fields:
-            fields["url"].configure(text=str(row.get("url") or "—")[:64])
-        if "apps" in fields:
-            apps = row.get("apps") or row.get("app_count") or "—"
-            fields["apps"].configure(text=str(apps))
+        self._refresh_detail_totp_code()
 
         clear_tags()
         for tag_text, tag_kind in (
             (status, kind),
-            (f"GEO {region}", "info") if region != "—" else ("", ""),
-            (str(row.get("browser") or "Profile ID"), "muted") if uuid not in {"", "—"} else ("", ""),
+            (str(row.get("browser") or ""), "muted") if uuid not in {"", "—"} else ("", ""),
         ):
             if not tag_text:
                 continue
             chip_bg = {
                 "moderation": "#3A2E14",
                 "publication": "#241A40",
+                "test": "#0F2E2A",
                 "ok": "#143328",
                 "error": "#3A1A20",
                 "ban": "#3A1A20",
@@ -2649,6 +2955,7 @@ class AppChecker(tk.Tk):
             chip_fg = {
                 "moderation": StyleManager.ACCENT_AMBER,
                 "publication": StyleManager.ACCENT_PURPLE,
+                "test": StyleManager.ACCENT_TEAL,
                 "ok": StyleManager.ACCENT_EMERALD,
                 "error": StyleManager.ACCENT_RED,
                 "ban": StyleManager.ACCENT_RED,
@@ -3382,6 +3689,123 @@ class AppChecker(tk.Tk):
         ).start()
         self.after(100, lambda: self._poll_queue(total=len(selected), done=0))
 
+    def _selected_detail_target(self) -> CheckTarget | None:
+        """Single console currently highlighted in the consoles list (detail panel)."""
+        panel = getattr(self, "console_panel", None)
+        if panel is None:
+            return None
+        selected = panel.get_selected_items()
+        if not selected:
+            return None
+        console_id = str(selected[0].get("id") or "").strip()
+        if not console_id:
+            return None
+        return next((t for t in self._targets if str(t.console_id) == console_id), None)
+
+    def start_open_quick_sites(self) -> None:
+        """Open privacy-policy + Google Account tabs in an already-running profile only."""
+        if self._is_busy:
+            return
+        target = self._selected_detail_target()
+        if target is None:
+            messagebox.showinfo(
+                "Открыть сайты",
+                "Выберите консоль слева, затем нажмите «Открыть сайты».\n"
+                "Профиль должен быть уже открыт («Открыть профиль»).",
+            )
+            return
+        if not target.uuid or target.uuid == "—":
+            messagebox.showerror("Открыть сайты", f"У «{target.profile}» нет Profile ID.")
+            return
+
+        config = load_config()
+        self.set_busy(True, f"Открываю сайты · {target.profile}")
+        threading.Thread(
+            target=self._open_quick_sites_worker,
+            args=(target, config),
+            daemon=True,
+        ).start()
+        self.after(100, self._poll_queue)
+
+    def _targets_for_workflow_action(self) -> list[CheckTarget]:
+        """Checked consoles, else currently selected detail console."""
+        panel = getattr(self, "console_panel", None)
+        if panel is None:
+            return []
+        checked = panel.get_checked_items()
+        if checked:
+            ids = {str(item.get("id") or "") for item in checked}
+            return [t for t in self._targets if str(t.console_id) in ids]
+        target = self._selected_detail_target()
+        return [target] if target is not None else []
+
+    def mark_selected_sent_to_test(self) -> None:
+        """Local distribution: move consoles out of «В публикацию» into test bucket."""
+        from services.console_workflow import STATUS_TEST, mark_sent_to_test
+
+        targets = self._targets_for_workflow_action()
+        if not targets:
+            messagebox.showinfo(
+                "В тестовый",
+                "Выберите или отметьте консоли со статусом «В публикацию», затем нажмите «В тестовый».",
+            )
+            return
+        crm_statuses = {str(t.console_id): str(t.upload_status or "") for t in targets if t.console_id}
+        changed = mark_sent_to_test([str(t.console_id) for t in targets], crm_statuses=crm_statuses)
+        self._fill_consoles(self._targets)
+        self._update_stat_cards()
+        if changed:
+            ToastNotification.show(
+                self,
+                f"В тестовый: {changed} · статус «{STATUS_TEST}» (только в программе)",
+                kind="success",
+            )
+            # Jump to test filter so publication list stays clean.
+            try:
+                self.console_panel._set_status_filter("test")
+            except Exception:
+                pass
+        else:
+            ToastNotification.show(self, "Уже в статусе «Отправлен в тестовый»", kind="info")
+
+    def clear_selected_test_status(self) -> None:
+        """Remove local test override — CRM status shows again."""
+        from services.console_workflow import clear_workflow_status
+
+        targets = self._targets_for_workflow_action()
+        if not targets:
+            messagebox.showinfo("Вернуть из тестового", "Выберите консоли в статусе «Отправлен в тестовый».")
+            return
+        changed = clear_workflow_status([str(t.console_id) for t in targets])
+        self._fill_consoles(self._targets)
+        self._update_stat_cards()
+        if changed:
+            ToastNotification.show(self, f"Возвращено из тестового: {changed}", kind="success")
+            try:
+                self.console_panel._set_status_filter("publication")
+            except Exception:
+                pass
+        else:
+            ToastNotification.show(self, "Локальный тестовый статус не найден", kind="info")
+
+    def _open_quick_sites_worker(self, target: CheckTarget, config: Config) -> None:
+        try:
+            provider = normalize_browser_type(
+                getattr(target, "browser_type", "") or detect_browser_type(profile=target.profile)
+            )
+            target.browser_type = provider
+            ok, message = open_quick_sites_in_running_profile(
+                browser_type=provider,
+                profile_id=target.uuid,
+                urls=QUICK_SITE_URLS,
+                dolphin_local_api=config.dolphin_local_api,
+                dolphin_token=config.dolphin_api_token,
+                octo_local_api=config.octo_local_api,
+            )
+            self._queue.put(("quick_sites_done", (ok, message, target.profile)))
+        except Exception as error:
+            self._queue.put(("quick_sites_done", (False, str(error), target.profile)))
+
     def start_open_from_results(self) -> None:
         """Open selected/checked verification-result consoles in Octo or Dolphin."""
         if self._is_busy:
@@ -3483,6 +3907,159 @@ class AppChecker(tk.Tk):
                         CheckResult(target, "Ошибка", [], "Сбой проверки", str(error), checked_at=now_timestamp()),
                     ))
         self._queue.put(("check_done", None))
+
+    def _refresh_farm_bulk_label(self) -> None:
+        panel = getattr(self, "farm_panel", None)
+        if panel is None or not hasattr(self, "_farm_selected_label"):
+            return
+        checked = len(panel.get_checked_items())
+        total = len(getattr(self, "_farm_targets", []) or [])
+        self._farm_selected_label.configure(text=f"Выбрано: {checked} · Фарм: {total}")
+
+    def start_load_farm(self) -> None:
+        if self._is_busy:
+            return
+        self.set_busy(True, "Загружаю фарм (registration-consoles)...")
+        threading.Thread(target=self._load_farm_worker, daemon=True).start()
+        self.after(100, self._poll_queue)
+
+    def _load_farm_worker(self) -> None:
+        try:
+            from services.farm_consoles import expand_registration_table, parse_registration_consoles
+
+            config = load_config()
+            session = make_session()
+            login_to_admin(session, config)
+            url = config.registration_consoles_url or "https://farm.farmchel.org/admin/registration-consoles"
+            response = session.get(url, timeout=40)
+            response.raise_for_status()
+            # Walks every Livewire page of the registration table (not only page 1).
+            html = expand_registration_table(session, response.text, response.url)
+            targets = parse_registration_consoles(html)
+            if not targets:
+                targets = parse_registration_consoles(response.text)
+            self._queue.put(("farm_load_done", targets))
+        except Exception as error:
+            self._queue.put(("error", f"Фарм: {error}"))
+
+    def start_open_farm(self) -> None:
+        if self._is_busy:
+            return
+        panel = getattr(self, "farm_panel", None)
+        if panel is None:
+            return
+        checked = panel.get_checked_items()
+        if not checked:
+            selected = panel.get_selected_items()
+            checked = selected
+        if not checked:
+            messagebox.showinfo(
+                "Фарм",
+                "Отметьте или выберите консоли, затем нажмите «Открыть с расширением».",
+                parent=self._dialog_parent(),
+            )
+            return
+        ids = {str(item.get("id") or "") for item in checked}
+        targets = [t for t in self._farm_targets if str(t.console_id) in ids]
+        if not targets:
+            messagebox.showinfo("Фарм", "Нет выбранных профилей для запуска.", parent=self._dialog_parent())
+            return
+        config = load_config()
+        from services.antidetect import resolve_onboarding_extension_path
+
+        ext_path = resolve_onboarding_extension_path(config.onboarding_extension_path)
+        if not ext_path:
+            messagebox.showerror(
+                "Фарм",
+                "Не найдена папка расширения (нужен manifest.json).\n\n"
+                "Укажи путь в Настройки → CRM → «Путь расширения»\n"
+                "обычно: Documents\\FARM\\dolphin-onboarding",
+                parent=self._dialog_parent(),
+            )
+            return
+        if not config.crm_integration_token.strip():
+            if not messagebox.askyesno(
+                "Фарм",
+                "Не задан Integration token (Настройки → CRM).\n"
+                "Профили откроются с расширением, но Bearer/account id не подставятся.\n\n"
+                "Продолжить без токена?",
+                parent=self._dialog_parent(),
+            ):
+                return
+        self.set_busy(True, f"Фарм: открываю 0/{len(targets)}")
+        threading.Thread(target=self._open_farm_worker, args=(targets, config), daemon=True).start()
+        self.after(100, lambda: self._poll_queue(total=len(targets), done=0))
+
+    def _open_farm_worker(self, targets: list, config: Config) -> None:
+        from urllib.parse import urlsplit
+
+        from services.farm_consoles import push_onboarding_config_via_cdp, wait_for_cdp
+
+        uuid_cache: dict[str, str] = {}
+        for target in targets:
+            # Adapt FarmTarget → CheckTarget-shaped object for open_console_in_browser
+            proxy = CheckTarget(
+                url=getattr(target, "url", "") or "",
+                profile=getattr(target, "profile", "") or "",
+                console_id=str(getattr(target, "console_id", "") or ""),
+                upload_status=str(getattr(target, "upload_status", "") or ""),
+                uuid=str(getattr(target, "uuid", "") or "—"),
+                octo_status=str(getattr(target, "octo_status", "") or "—"),
+                browser_type=str(getattr(target, "browser_type", BROWSER_OCTO) or BROWSER_OCTO),
+                login_email=str(getattr(target, "email", "") or ""),
+            )
+            label = browser_label(proxy.browser_type)
+            self._queue.put(("farm_open_start", (proxy.console_id, f"Запуск {label}…")))
+            resolve_target_profile_id(proxy, config, uuid_cache)
+            target.uuid = proxy.uuid
+            target.browser_type = proxy.browser_type
+            ok, message = open_console_in_browser(
+                proxy,
+                config,
+                force_start=True,
+                extension_path=getattr(config, "onboarding_extension_path", "") or "",
+            )
+            ext_note = ""
+            if ok and config.crm_integration_token.strip():
+                endpoint, cdp_error = wait_for_cdp(
+                    browser_type=proxy.browser_type,
+                    profile_id=proxy.uuid,
+                    dolphin_local_api=config.dolphin_local_api,
+                    dolphin_token=config.dolphin_api_token,
+                    octo_local_api=config.octo_local_api,
+                )
+                if endpoint:
+                    local_port = ""
+                    local_token = ""
+                    if normalize_browser_type(proxy.browser_type) == BROWSER_DOLPHIN:
+                        local_port = str(urlsplit(config.dolphin_local_api).port or 3001)
+                        local_token = config.dolphin_api_token
+                    else:
+                        local_port = str(urlsplit(config.octo_local_api).port or 58888)
+                    pushed, push_detail = push_onboarding_config_via_cdp(
+                        endpoint,
+                        api_base=config.crm_api_base,
+                        bearer=config.crm_integration_token,
+                        account_id=proxy.console_id,
+                        profile_uuid=proxy.uuid if normalize_browser_type(proxy.browser_type) == BROWSER_OCTO else "",
+                        local_api_port=local_port,
+                        local_api_token=local_token,
+                        provider=proxy.browser_type,
+                        extension_path=getattr(config, "onboarding_extension_path", "") or "",
+                    )
+                    ext_note = f" · {push_detail}" if pushed else f" · расширение: {push_detail}"
+                else:
+                    ext_note = f" · расширение: нет CDP ({cdp_error})"
+            elif ok:
+                ext_note = " · без токена расширения"
+            target.octo_status = message + ext_note
+            self._queue.put(
+                (
+                    "farm_open_result",
+                    (proxy.console_id, "Открыто" if ok else "Ошибка", message + ext_note),
+                )
+            )
+        self._queue.put(("farm_open_done", None))
 
     def _open_octo_worker(self, targets: list[CheckTarget], config: Config) -> None:
         uuid_cache: dict[str, str] = {}
@@ -3623,6 +4200,48 @@ class AppChecker(tk.Tk):
                 self.set_busy(False, f"Octo: готово {done}/{total}")
                 return
 
+            elif event == "farm_load_done":
+                from services.farm_consoles import farm_targets_to_rows
+
+                targets = payload or []
+                self._farm_targets = list(targets)
+                if hasattr(self, "farm_panel"):
+                    self.farm_panel.set_data(farm_targets_to_rows(self._farm_targets))
+                self._refresh_farm_bulk_label()
+                self.set_busy(False, f"Фарм: загружено {len(self._farm_targets)}")
+                self.quick_stat_label.configure(text=f"Фарм: {len(self._farm_targets)} консолей")
+                try:
+                    ToastNotification.show(self, f"Фарм загружен: {len(self._farm_targets)}", kind="success")
+                except Exception:
+                    pass
+                return
+
+            elif event == "farm_open_start":
+                console_id, details = payload
+                if hasattr(self, "farm_panel"):
+                    self.farm_panel.patch_row(str(console_id), octo=str(details))
+                self.status_label.configure(text=f"Фарм · {console_id}: {details}")
+
+            elif event == "farm_open_result":
+                done += 1
+                console_id, status, details = payload
+                if hasattr(self, "farm_panel"):
+                    self.farm_panel.patch_row(str(console_id), octo=f"{status}: {details}")
+                for target in self._farm_targets:
+                    if str(target.console_id) == str(console_id):
+                        target.octo_status = f"{status}: {details}"
+                        break
+                self.status_label.configure(text=f"Фарм: открываю {done}/{total}")
+                self.quick_stat_label.configure(text=f"Фарм открыто: {done}/{total}")
+
+            elif event == "farm_open_done":
+                self.set_busy(False, f"Фарм: готово {done}/{total}")
+                try:
+                    ToastNotification.show(self, f"Фарм: готово {done}/{total}", kind="success")
+                except Exception:
+                    pass
+                return
+
             elif event == "octo_api_done":
                 ok, message = payload
                 self.set_busy(False, "Готово")
@@ -3632,6 +4251,16 @@ class AppChecker(tk.Tk):
                 else:
                     self.quick_stat_label.configure(text=message)
                     messagebox.showerror("Octo API", message, parent=self._dialog_parent())
+                return
+
+            elif event == "quick_sites_done":
+                ok, message, profile = payload if isinstance(payload, tuple) else (False, str(payload), "")
+                self.set_busy(False, "Сайты открыты" if ok else "Сайты не открыты")
+                title = f"Открыть сайты · {profile}" if profile else "Открыть сайты"
+                if ok:
+                    ToastNotification.show(self, str(message), kind="success")
+                else:
+                    messagebox.showwarning(title, str(message), parent=self._dialog_parent())
                 return
 
             elif event == "automation_log":
@@ -3822,6 +4451,13 @@ class AppChecker(tk.Tk):
         if not already_built:
             console_url_value = selected.url if selected and selected.url else ""
             parsed_ids = parse_play_console_url(console_url_value)
+            if selected is not None:
+                developer_from_crm = str(getattr(selected, "developer_id", "") or "").strip() or parse_play_developer_id(
+                    console_url_value
+                )
+                if developer_from_crm:
+                    app_id = parsed_ids[1] if parsed_ids else ""
+                    parsed_ids = (developer_from_crm, app_id)
             build_automation_ui(self, host, selected, parsed_ids)
             self._automation_initialized = True
             try:
@@ -3888,7 +4524,8 @@ class AppChecker(tk.Tk):
         match = re.search(r"developers/(\d+)/app/(\d+)", url or "")
         if match:
             return match.group(1), match.group(2)
-        return "", ""
+        developer_id = parse_play_developer_id(url or "")
+        return developer_id, ""
 
     def _automation_job_from_target(self, target: CheckTarget) -> dict[str, str] | None:
         """Build queue job. developerId/appId may be empty — filled later from open Console."""
@@ -3896,6 +4533,7 @@ class AppChecker(tk.Tk):
         if not uuid:
             return None
         developer_id, app_id = self._parse_console_ids(target.url or "")
+        developer_id = str(getattr(target, "developer_id", "") or "").strip() or developer_id
         browser_type = detect_browser_type(
             profile=target.profile,
             profile_id=uuid,
@@ -3909,6 +4547,9 @@ class AppChecker(tk.Tk):
             "developerId": developer_id,
             "appId": app_id,
             "browser_type": browser_type,
+            "password": str(getattr(target, "password", "") or ""),
+            "two_fa": str(getattr(target, "two_fa", "") or ""),
+            "login_email": str(getattr(target, "login_email", "") or ""),
         }
 
     def _automation_queue_job_key(self, job: dict[str, str]) -> str:

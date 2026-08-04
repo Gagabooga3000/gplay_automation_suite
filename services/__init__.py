@@ -73,7 +73,18 @@ def deep_set(data: dict, key: str, value: Any) -> None:
     data[key] = value
 
 
-def merge_site_fields(data: dict, *, login_url: str, consoles_url: str, email: str, password: str) -> dict:
+def merge_site_fields(
+    data: dict,
+    *,
+    login_url: str,
+    consoles_url: str,
+    email: str,
+    password: str,
+    registration_consoles_url: str = "",
+    crm_integration_token: str = "",
+    crm_api_base: str = "",
+    onboarding_extension_path: str = "",
+) -> dict:
     merged = dict(data)
     if login_url.strip():
         merged["login_url"] = login_url.strip()
@@ -83,6 +94,14 @@ def merge_site_fields(data: dict, *, login_url: str, consoles_url: str, email: s
         merged["email"] = email.strip()
     if password:
         merged["password"] = password
+    if registration_consoles_url.strip():
+        merged["registration_consoles_url"] = registration_consoles_url.strip()
+    if crm_integration_token:
+        merged["crm_integration_token"] = crm_integration_token
+    if crm_api_base.strip():
+        merged["crm_api_base"] = crm_api_base.strip()
+    if onboarding_extension_path.strip():
+        merged["onboarding_extension_path"] = onboarding_extension_path.strip()
     return merged
 
 

@@ -13,6 +13,7 @@ class StatusBadge(tk.Frame):
     COLORS = {
         "moderation": (StyleManager.ACCENT_AMBER, "#3A2E14"),
         "publication": (StyleManager.ACCENT_PURPLE, "#241A40"),
+        "test": (StyleManager.ACCENT_BLUE, "#0F2A3A"),
         "ok": (StyleManager.ACCENT_EMERALD, "#143328"),
         "published": (StyleManager.ACCENT_EMERALD, "#143328"),
         "success": (StyleManager.ACCENT_EMERALD, "#143328"),
@@ -84,6 +85,8 @@ def status_kind_from_text(value: str) -> str:
         return "ban"
     if any(x in text for x in ("ошиб", "error", "fail")):
         return "error"
+    if any(x in text for x in ("тестов", "test sent", "sent to test")):
+        return "test"
     if (
         "в публикац" in text
         or "to publication" in text

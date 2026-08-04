@@ -246,8 +246,51 @@ class SettingsController:
         form.columnconfigure(1, weight=1)
         self._add_entry(form, 0, "Login URL", "login_url", str(data.get("login_url") or ""))
         self._add_entry(form, 1, "Consoles URL", "consoles_url", str(data.get("consoles_url") or ""))
-        self._add_entry(form, 2, "Email", "email", str(data.get("email") or ""))
-        self._add_entry(form, 3, "Password", "password", str(data.get("password") or ""), secret=True)
+        self._add_entry(
+            form,
+            2,
+            "Фарм URL",
+            "registration_consoles_url",
+            str(data.get("registration_consoles_url") or "https://farm.farmchel.org/admin/registration-consoles"),
+        )
+        self._add_entry(
+            form,
+            3,
+            "CRM API base",
+            "crm_api_base",
+            str(data.get("crm_api_base") or "https://farm.farmchel.org"),
+        )
+        self._add_entry(form, 4, "Email", "email", str(data.get("email") or ""))
+        self._add_entry(form, 5, "Password", "password", str(data.get("password") or ""), secret=True)
+        self._add_entry(
+            form,
+            6,
+            "Integration token",
+            "crm_integration_token",
+            str(data.get("crm_integration_token") or ""),
+            secret=True,
+        )
+        from services.antidetect import default_onboarding_extension_path, resolve_onboarding_extension_path
+
+        default_ext = resolve_onboarding_extension_path(str(data.get("onboarding_extension_path") or "")) or default_onboarding_extension_path()
+        self._add_entry(
+            form,
+            7,
+            "Путь расширения",
+            "onboarding_extension_path",
+            str(data.get("onboarding_extension_path") or default_ext),
+        )
+        tk.Label(
+            left,
+            text="Integration token — Bearer из CRM → Интеграции → Dolphin/Octo онбординг.\n"
+            "Путь расширения — папка unpacked (manifest.json), по умолчанию Documents\\FARM\\dolphin-onboarding. "
+            "При «Открыть с расширением» Octo стартует с --load-extension (режим разработчика).",
+            bg=StyleManager.BG_CARD,
+            fg=StyleManager.TEXT_MUTED,
+            font=StyleManager.FONT_TINY,
+            wraplength=560,
+            justify=tk.LEFT,
+        ).pack(anchor="w", pady=(8, 0))
 
         actions = tk.Frame(left, bg=StyleManager.BG_CARD)
         actions.pack(fill=tk.X, pady=(14, 0))
@@ -754,12 +797,27 @@ class SettingsController:
         password = self._vars["password"].get()
         if not password:
             password = str(data.get("password") or "")
+        integration = self._vars.get("crm_integration_token")
+        integration_token = integration.get().strip() if integration is not None else ""
+        if not integration_token:
+            integration_token = str(data.get("crm_integration_token") or "")
+        reg_url = ""
+        if "registration_consoles_url" in self._vars:
+            reg_url = self._vars["registration_consoles_url"].get()
+        api_base = self._vars["crm_api_base"].get() if "crm_api_base" in self._vars else ""
+        ext_path = ""
+        if "onboarding_extension_path" in self._vars:
+            ext_path = self._vars["onboarding_extension_path"].get()
         merged = merge_site_fields(
             data,
             login_url=self._vars["login_url"].get(),
             consoles_url=self._vars["consoles_url"].get(),
             email=self._vars["email"].get(),
             password=password,
+            registration_consoles_url=reg_url,
+            crm_api_base=api_base,
+            crm_integration_token=integration_token,
+            onboarding_extension_path=ext_path,
         )
         if not messagebox.askyesno("Настройки", "Сохранить CRM-настройки в site_config.json?", parent=self.app):
             return

@@ -112,6 +112,25 @@ class IconStore:
             y2 = c + math.sin(angle) * R
             self._line(draw, [(x1, y1), (x2, y2)], stroke, color)
 
+    def _icon_farm(self, draw, size, pad, stroke, color) -> None:
+        # sprout / farm mark
+        mid = size / 2
+        self._line(draw, [(mid, size - pad), (mid, pad + size * 0.35)], stroke, color)
+        draw.arc(
+            [pad, pad, mid + stroke, mid + stroke],
+            start=200,
+            end=40,
+            fill=color,
+            width=stroke,
+        )
+        draw.arc(
+            [mid - stroke, pad, size - pad, mid + stroke],
+            start=140,
+            end=340,
+            fill=color,
+            width=stroke,
+        )
+
     def _icon_report(self, draw, size, pad, stroke, color) -> None:
         # clipboard / report sheet
         draw.rounded_rectangle([pad + 2, pad, size - pad - 2, size - pad], radius=stroke, outline=color, width=stroke)

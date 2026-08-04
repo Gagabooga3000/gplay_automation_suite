@@ -1,6 +1,10 @@
 {
   "login_url": "https://farm.farmchel.org/admin/login",
   "consoles_url": "https://farm.farmchel.org/admin/app-upload-consoles",
+  "registration_consoles_url": "https://farm.farmchel.org/admin/registration-consoles",
+  "crm_api_base": "https://farm.farmchel.org",
+  "crm_integration_token": "",
+  "onboarding_extension_path": "C:/Users/YOU/Documents/FARM/dolphin-onboarding",
   "email": "",
   "password": "",
   "blocked_statuses": [

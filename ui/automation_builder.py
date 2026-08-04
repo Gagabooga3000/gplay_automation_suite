@@ -422,6 +422,17 @@ def build_automation_ui(owner, win: tk.Misc, selected, parsed_ids: tuple[str, st
     profile_value = selected.profile if selected is not None else ""
     selected_url = selected.url if selected is not None else ""
     developer_id, app_id = parsed_ids or ("", "")
+    if selected is not None:
+        crm_developer = str(getattr(selected, "developer_id", "") or "").strip()
+        if crm_developer:
+            developer_id = crm_developer
+        elif not developer_id and selected_url:
+            try:
+                from services.parsers import parse_play_developer_id
+
+                developer_id = parse_play_developer_id(selected_url)
+            except Exception:
+                pass
 
     for name, value in {
         "uuid": uuid_value,
@@ -959,9 +970,14 @@ def build_automation_ui(owner, win: tk.Misc, selected, parsed_ids: tuple[str, st
 
     def parse_console_ids(value: str) -> tuple[str, str] | None:
         import re
+        from services.parsers import parse_play_developer_id
+
         match = re.search(r"developers/(\d+)/app/(\d+)", value or "")
         if match:
             return match.group(1), match.group(2)
+        developer_id = parse_play_developer_id(value or "")
+        if developer_id:
+            return developer_id, ""
         return None
 
     def apply_target(target) -> None:
@@ -969,8 +985,19 @@ def build_automation_ui(owner, win: tk.Misc, selected, parsed_ids: tuple[str, st
         owner._automation_vars["profile"].set(target.profile)
         owner._automation_vars["consoleUrl"].set(target.url or "")
         parsed = parse_console_ids(target.url or "")
-        owner._automation_vars["developerId"].set(parsed[0] if parsed else "")
-        owner._automation_vars["appId"].set(parsed[1] if parsed else "")
+        crm_developer = str(getattr(target, "developer_id", "") or "").strip()
+        developer_id = crm_developer or (parsed[0] if parsed else "")
+        app_id = parsed[1] if parsed else ""
+        owner._automation_vars["developerId"].set(developer_id)
+        owner._automation_vars["appId"].set(app_id)
+        login_password = str(getattr(target, "password", "") or "").strip()
+        login_email = str(getattr(target, "login_email", "") or "").strip()
+        if login_password and "loginPassword" in owner._automation_vars:
+            if not owner._automation_vars["loginPassword"].get().strip():
+                owner._automation_vars["loginPassword"].set(login_password)
+        if login_email and "loginUsername" in owner._automation_vars:
+            if not owner._automation_vars["loginUsername"].get().strip():
+                owner._automation_vars["loginUsername"].set(login_email)
         # Keep attach-only workflow: do not force profile restart on selection.
         owner._automation_vars["startOcto"].set(False)
         active = "актив" in (target.octo_status or "").lower() or (target.uuid and target.uuid != "—")

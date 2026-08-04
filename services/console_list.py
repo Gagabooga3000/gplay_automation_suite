@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from services.console_workflow import effective_status
+
 
 class ConsoleLike(Protocol):
     console_id: str
@@ -15,6 +17,10 @@ class ConsoleLike(Protocol):
     last_checked_at: str
     url: str
     browser_type: str
+    password: str
+    two_fa: str
+    developer_id: str
+    login_email: str
 
 
 def targets_to_rows(targets: list[Any]) -> list[dict[str, object]]:
@@ -25,17 +31,24 @@ def targets_to_rows(targets: list[Any]) -> list[dict[str, object]]:
             browser_label = "Dolphin"
         else:
             browser_label = "Octo"
+        crm_status = str(getattr(target, "upload_status", "") or "")
+        display_status = effective_status(str(getattr(target, "console_id", "") or ""), crm_status)
         rows.append(
             {
                 "id": target.console_id,
                 "profile": target.profile,
                 "uuid": target.uuid,
                 "browser": browser_label,
-                "upload_status": target.upload_status,
+                "upload_status": display_status,
+                "crm_status": crm_status,
                 "octo": getattr(target, "octo_status", "") or "",
                 "moderation_sent_at": target.moderation_sent_at or "—",
                 "last_checked_at": target.last_checked_at or "—",
                 "url": target.url,
+                "password": getattr(target, "password", "") or "",
+                "two_fa": getattr(target, "two_fa", "") or "",
+                "developer_id": getattr(target, "developer_id", "") or "",
+                "login_email": getattr(target, "login_email", "") or "",
             }
         )
     return rows

@@ -5,15 +5,21 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
 
 ENV_PATH = Path(".env")
+DEFAULT_ONBOARDING_EXTENSION = Path.home() / "Documents" / "FARM" / "dolphin-onboarding"
 
 BROWSER_OCTO = "octo"
 BROWSER_DOLPHIN = "dolphin"
+
+QUICK_SITE_URLS = (
+    "https://app-privacy-policy-generator.firebaseapp.com/",
+    "https://myaccount.google.com/",
+)
 
 DOLPHIN_ID_RE = re.compile(r"^\d{3,}$")
 OCTO_UUID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
@@ -129,6 +135,7 @@ def extract_dolphin_id_from_page(page_html: str) -> str:
         r"Dolphin(?:\s*Anty)?\s*ID:\s*(\d{3,})",
         r"Dolphin(?:\s*Anty)?:\s*(\d{3,})",
         r"Profile ID Dolphin\s*(\d{3,})",
+        r"Profile ID\s+(\d{6,})\s+already running",
     ):
         match = re.search(pattern, text, re.IGNORECASE)
         if match:
@@ -592,3 +599,186 @@ def probe_dolphin(local_api: str, token: str = "", timeout: float = 8.0) -> tupl
 
 def browser_label(browser_type: str) -> str:
     return "Dolphin" if normalize_browser_type(browser_type) == BROWSER_DOLPHIN else "Octo"
+
+
+def default_onboarding_extension_path() -> str:
+    return str(DEFAULT_ONBOARDING_EXTENSION)
+
+
+def resolve_onboarding_extension_path(configured: str = "") -> str:
+    """Return absolute path to unpacked onboarding extension, or '' if missing."""
+    candidates = []
+    raw = str(configured or "").strip().strip('"')
+    if raw:
+        candidates.append(Path(raw))
+    candidates.append(DEFAULT_ONBOARDING_EXTENSION)
+    # Suite sibling / common local checkouts
+    here = Path(__file__).resolve().parents[1]
+    candidates.extend(
+        [
+            here / "dolphin-onboarding",
+            here.parent / "dolphin-onboarding",
+            Path.home() / "Documents" / "FARM" / "dolphin-onboarding",
+        ]
+    )
+    seen: set[str] = set()
+    for path in candidates:
+        try:
+            resolved = path.expanduser().resolve()
+        except Exception:
+            continue
+        key = str(resolved).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if (resolved / "manifest.json").is_file():
+            return str(resolved)
+    return ""
+
+
+def chromium_load_extension_flags(extension_path: str) -> list[str]:
+    """
+    Chromium flags to load an unpacked MV3 extension at profile start.
+
+    Needed for Farm «Открыть с расширением»: Octo profiles often have no
+    cloud-synced onboarding extension, so we inject the local unpacked folder.
+    """
+    path = resolve_onboarding_extension_path(extension_path)
+    if not path:
+        return []
+    # Chromium on Windows accepts backslashes; keep absolute path as-is.
+    return [
+        f"--load-extension={path}",
+        "--disable-features=DisableLoadExtensionCommandLineSwitch",
+        "--enable-unsafe-extension-debugging",
+    ]
+
+
+def cdp_http_base(endpoint: str) -> str:
+    """Normalize ws/http CDP endpoint to http://host:port for /json/* calls."""
+    value = str(endpoint or "").strip()
+    if not value:
+        return ""
+    if value.startswith("ws://"):
+        value = "http://" + value[len("ws://") :]
+    elif value.startswith("wss://"):
+        value = "https://" + value[len("wss://") :]
+    parsed = urlsplit(value)
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def open_url_via_cdp(endpoint: str, url: str, *, timeout: float = 8.0) -> tuple[bool, str]:
+    """Open a URL in a running Chromium profile via DevTools /json/new."""
+    base = cdp_http_base(endpoint)
+    target = str(url or "").strip()
+    if not base:
+        return False, "Нет CDP endpoint"
+    if not target:
+        return False, "Пустой URL"
+    # Chrome expects the target URL after '?'; keep ':' '/' unescaped.
+    new_url = f"{base}/json/new?{target}"
+    last_error = ""
+    for method in ("PUT", "GET"):
+        try:
+            response = requests.request(method, new_url, timeout=timeout)
+            if response.status_code < 400:
+                return True, "ok"
+            last_error = f"HTTP {response.status_code}: {(response.text or '')[:160]}"
+        except requests.RequestException as error:
+            last_error = str(error)
+    return False, last_error or "Не удалось открыть вкладку"
+
+
+def open_urls_via_cdp(endpoint: str, urls: list[str] | tuple[str, ...], *, timeout: float = 8.0) -> tuple[bool, str]:
+    opened = 0
+    errors: list[str] = []
+    for url in urls:
+        ok, detail = open_url_via_cdp(endpoint, url, timeout=timeout)
+        if ok:
+            opened += 1
+        else:
+            errors.append(f"{url}: {detail}")
+    if opened == 0:
+        return False, errors[0] if errors else "Не удалось открыть ссылки"
+    if errors:
+        return True, f"Открыто {opened}/{len(list(urls))}. Ошибки: {'; '.join(errors[:2])}"
+    return True, f"Открыто вкладок: {opened}"
+
+
+def resolve_octo_cdp_endpoint(local_api: str, profile_uuid: str) -> tuple[str, str]:
+    """Return (endpoint, error) for an already-running Octo profile."""
+    uuid = normalize_profile_id(profile_uuid, BROWSER_OCTO)
+    if uuid == "—":
+        return "", "Нет Octo UUID"
+    base = str(local_api or "http://127.0.0.1:58888").rstrip("/")
+    base = re.sub(r"/api/profiles(?:/start)?/?$", "", base, flags=re.IGNORECASE) or "http://127.0.0.1:58888"
+    try:
+        response = requests.get(f"{base}/api/profiles/active", timeout=8)
+        response.raise_for_status()
+        payload = response.json()
+        profiles = payload if isinstance(payload, list) else (payload.get("data") if isinstance(payload, dict) else [])
+        wanted = uuid.replace("-", "").lower()
+        for item in profiles or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("uuid") or "").replace("-", "").lower() != wanted:
+                continue
+            endpoint = str(item.get("ws_endpoint") or item.get("wsEndpoint") or "").strip()
+            if not endpoint:
+                port = item.get("debug_port") or item.get("debugPort")
+                if port:
+                    endpoint = f"http://127.0.0.1:{port}"
+            if endpoint and dolphin_cdp_alive(endpoint):
+                return endpoint, ""
+            if endpoint:
+                return "", f"Профиль Octo запущен, но CDP не отвечает ({endpoint})"
+            return "", "Профиль Octo запущен без debug_port/CDP"
+        return "", "Консоль не открыта в Octo. Сначала нажмите «Открыть профиль»."
+    except requests.RequestException as error:
+        return "", f"Octo Local API недоступен: {error}"
+
+
+def resolve_running_profile_cdp(
+    *,
+    browser_type: str,
+    profile_id: str,
+    dolphin_local_api: str = "",
+    dolphin_token: str = "",
+    octo_local_api: str = "",
+) -> tuple[str, str]:
+    """CDP for an already-open profile only — never starts the browser."""
+    provider = normalize_browser_type(browser_type)
+    if provider == BROWSER_DOLPHIN:
+        ok, detail = ensure_dolphin_attach_ready(profile_id)
+        if ok:
+            return detail, ""
+        # detail is the error message from ensure_dolphin_attach_ready
+        return "", (
+            "Консоль не открыта в Dolphin (нет живого CDP).\n"
+            "Сначала нажмите «Открыть профиль», затем «Открыть сайты»."
+        )
+    return resolve_octo_cdp_endpoint(octo_local_api, profile_id)
+
+
+def open_quick_sites_in_running_profile(
+    *,
+    browser_type: str,
+    profile_id: str,
+    urls: list[str] | tuple[str, ...] | None = None,
+    dolphin_local_api: str = "",
+    dolphin_token: str = "",
+    octo_local_api: str = "",
+) -> tuple[bool, str]:
+    """Open helper sites in the already-running antidetect profile."""
+    endpoint, error = resolve_running_profile_cdp(
+        browser_type=browser_type,
+        profile_id=profile_id,
+        dolphin_local_api=dolphin_local_api,
+        dolphin_token=dolphin_token,
+        octo_local_api=octo_local_api,
+    )
+    if not endpoint:
+        return False, error or "Консоль не открыта"
+    return open_urls_via_cdp(endpoint, urls or QUICK_SITE_URLS)

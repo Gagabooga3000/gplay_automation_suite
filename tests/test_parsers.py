@@ -11,11 +11,13 @@ from services import atomic_write_json, mask_secrets, merge_site_fields, read_js
 from services.parsers import (
     classify_upload_outcome,
     count_uploads_in_window,
+    extract_crm_account_credentials,
     is_blocked_status,
     normalize_status,
     normalize_uuid,
     parse_crm_upload_date,
     parse_play_console_url,
+    parse_play_developer_id,
 )
 
 
@@ -45,6 +47,44 @@ class ParserTests(unittest.TestCase):
         url = "https://play.google.com/console/u/0/developers/1234567890/app/9876543210/app-content"
         self.assertEqual(parse_play_console_url(url), ("1234567890", "9876543210"))
         self.assertIsNone(parse_play_console_url("https://play.google.com/store/apps/dev?id=1"))
+
+    def test_parse_play_developer_id(self) -> None:
+        self.assertEqual(
+            parse_play_developer_id("https://play.google.com/store/apps/dev?id=7249903642616589849"),
+            "7249903642616589849",
+        )
+        self.assertEqual(
+            parse_play_developer_id(
+                "https://play.google.com/console/u/0/developers/1234567890/app/9876543210/app-content"
+            ),
+            "1234567890",
+        )
+        self.assertEqual(parse_play_developer_id(""), "")
+
+    def test_extract_crm_account_credentials(self) -> None:
+        text = """
+Почта
+user@example.com
+Пароль
+SecretPass123
+Номер
++447000000000
+Ссылка
+https://play.google.com/store/apps/dev?id=7321338056517676625
+2FA
+TOTP код (2fa.fb.tools)
+306823
+2FA QR
+ATTS62VK7BBXJJ5QFEZ7DR3KBBN6K2KQ
+Backup codes
+developer_id
+7321338056517676625
+"""
+        creds = extract_crm_account_credentials(text)
+        self.assertEqual(creds["login_email"], "user@example.com")
+        self.assertEqual(creds["password"], "SecretPass123")
+        self.assertEqual(creds["two_fa"], "ATTS62VK7BBXJJ5QFEZ7DR3KBBN6K2KQ")
+        self.assertEqual(creds["developer_id"], "7321338056517676625")
 
     def test_blocked_status(self) -> None:
         self.assertTrue(is_blocked_status("Бан", ["Бан", "Отлёт"]))

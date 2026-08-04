@@ -20,5 +20,9 @@ data/telegram_config.json
 data/ui_prefs.json
 data/ui_state.json
 data/report_draft.json
+data/console_workflow.json
+data/_reg_*.html
+data/_probe_*.py
+data/_probe_*.json
 debug_*.html
 _eff_preset_*.html

@@ -134,6 +134,7 @@ class DashboardList(ttk.Frame):
                 ("all", "Все", StyleManager.ACCENT_PURPLE),
                 ("moderation", "В модерации", StyleManager.ACCENT_AMBER),
                 ("publication", "В публикации", StyleManager.ACCENT_PURPLE),
+                ("test", "В тестовый", StyleManager.ACCENT_TEAL),
                 ("ok", "Проверено", StyleManager.ACCENT_EMERALD),
                 ("error", "Ошибка", StyleManager.ACCENT_RED),
                 ("unchecked", "Не проверено", StyleManager.ACCENT_BLUE),
@@ -420,6 +421,8 @@ class DashboardList(ttk.Frame):
                 return bool(row.get("last_checked_at") and row.get("last_checked_at") not in {"", "—"}) and kind not in {"error", "ban"}
             if self._status_filter == "publication":
                 return kind == "publication"
+            if self._status_filter == "test":
+                return kind == "test"
             if self._status_filter == "error":
                 return kind in {"error", "ban"}
             return kind == self._status_filter
@@ -458,6 +461,7 @@ class DashboardList(ttk.Frame):
                 "all": len(self._all_items),
                 "moderation": 0,
                 "publication": 0,
+                "test": 0,
                 "ok": 0,
                 "error": 0,
                 "unchecked": 0,
@@ -468,16 +472,19 @@ class DashboardList(ttk.Frame):
                     counts["moderation"] += 1
                 elif kind == "publication":
                     counts["publication"] += 1
+                elif kind == "test":
+                    counts["test"] += 1
                 elif kind in {"error", "ban"}:
                     counts["error"] += 1
                 if not row.get("last_checked_at") or row.get("last_checked_at") in {"", "—"}:
                     counts["unchecked"] += 1
-                elif kind not in {"error", "ban"}:
+                elif kind not in {"error", "ban", "test"}:
                     counts["ok"] += 1
             labels = {
                 "all": f"Все {counts['all']}",
                 "moderation": f"В модерации {counts['moderation']}",
                 "publication": f"В публикации {counts['publication']}",
+                "test": f"В тестовый {counts['test']}",
                 "ok": f"Проверено {counts['ok']}",
                 "error": f"Ошибка {counts['error']}",
                 "unchecked": f"Не проверено {counts['unchecked']}",
@@ -573,6 +580,7 @@ class DashboardList(ttk.Frame):
         marks = {
             "moderation": "●",
             "publication": "◆",
+            "test": "▶",
             "ok": "●",
             "error": "●",
             "ban": "●",
