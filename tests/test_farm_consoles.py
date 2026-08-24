@@ -47,4 +47,6 @@ def test_onboarding_configure_url():
     assert url.startswith("http://127.0.0.1/")
     assert "farmchel-onboard=" in url
     assert "registration-consoles" not in url
-    assert "tok" not in url.split("#", 1)[0]
+    # Bearer must only appear inside the encoded token, not as plaintext query/path.
+    before_token = url.split("farmchel-onboard=", 1)[0]
+    assert "tok" not in before_token

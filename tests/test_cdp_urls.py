@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from services.antidetect import (
+    APP_PASSWORDS_URL,
     QUICK_SITE_URLS,
     cdp_http_base,
     open_url_via_cdp,
@@ -25,6 +26,7 @@ class CdpUrlTests(unittest.TestCase):
     def test_quick_site_urls(self) -> None:
         self.assertIn("https://app-privacy-policy-generator.firebaseapp.com/", QUICK_SITE_URLS)
         self.assertIn("https://myaccount.google.com/", QUICK_SITE_URLS)
+        self.assertEqual(APP_PASSWORDS_URL, "https://myaccount.google.com/apppasswords")
 
     @patch("services.antidetect.requests.request")
     def test_open_url_via_cdp_put(self, request_mock: MagicMock) -> None:

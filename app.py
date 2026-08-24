@@ -25,8 +25,11 @@ from bs4 import BeautifulSoup
 from services.antidetect import (
     BROWSER_DOLPHIN,
     BROWSER_OCTO,
+    APP_PASSWORDS_URL,
     QUICK_SITE_URLS,
     browser_label,
+    check_dolphin_can_launch,
+    check_octo_can_launch,
     clear_dolphin_cdp_env,
     detect_browser_type,
     dolphin_cdp_alive,
@@ -111,6 +114,8 @@ class CheckTarget:
     uploaded_at: str = ""
     moderation_sent_at: str = ""
     last_checked_at: str = ""
+    check_status: str = ""
+    check_error: str = ""
     browser_type: str = BROWSER_OCTO
     password: str = ""
     two_fa: str = ""
@@ -749,6 +754,28 @@ def open_console_in_browser(
     )
 
 
+def check_console_can_launch(
+    target: CheckTarget,
+    config: Config,
+    cache: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Resolve profile id and probe Local API — does not start the browser."""
+    resolve_target_profile_id(target, config, cache if cache is not None else {})
+    provider = normalize_browser_type(getattr(target, "browser_type", BROWSER_OCTO))
+    if provider == BROWSER_DOLPHIN:
+        return check_dolphin_can_launch(
+            target.uuid,
+            local_api=config.dolphin_local_api,
+            token=config.dolphin_api_token,
+            command_template=config.dolphin_command_template,
+        )
+    return check_octo_can_launch(
+        target.uuid,
+        config.octo_local_api,
+        command_template=config.octo_command_template,
+    )
+
+
 def resolve_target_uuid(target: CheckTarget, config: Config) -> str:
     provider = normalize_browser_type(getattr(target, "browser_type", BROWSER_OCTO))
     if target.uuid and target.uuid != "—":
@@ -1379,6 +1406,8 @@ def check_target(target: CheckTarget) -> CheckResult:
     target.last_checked_at = checked_at
 
     def make_result(status: str, apps: list[AppInfo], details: str, error: str = "") -> CheckResult:
+        target.check_status = status
+        target.check_error = error
         return CheckResult(target, status, apps, details, error, checked_at=checked_at)
 
     try:
@@ -1745,6 +1774,9 @@ class AppChecker(tk.Tk):
         SoftButton(bulk, text="Открыть профиль", style="Ghost.TButton", command=self.start_open_octo).pack(
             side=tk.LEFT, padx=(gap, 0)
         )
+        SoftButton(bulk, text="Проверить запуск", style="Ghost.TButton", command=self.start_check_launch).pack(
+            side=tk.LEFT, padx=(gap, 0)
+        )
         SoftButton(bulk, text="В тестовый", style="Accent.TButton", command=self.mark_selected_sent_to_test).pack(
             side=tk.LEFT, padx=(gap, 0)
         )
@@ -1813,16 +1845,25 @@ class AppChecker(tk.Tk):
         ).pack(pady=(6, 0))
 
         self._detail_content = tk.Frame(self._console_detail, bg=StyleManager.BG_CARD)
+        title_row = tk.Frame(self._detail_content, bg=StyleManager.BG_CARD)
+        title_row.pack(fill=tk.X)
         self._detail_title = tk.Label(
-            self._detail_content,
+            title_row,
             text="",
             bg=StyleManager.BG_CARD,
             fg=StyleManager.TEXT,
             font=(StyleManager.FONT_FAMILY, 12, "bold"),
             anchor="w",
-            wraplength=260,
+            wraplength=220,
         )
-        self._detail_title.pack(fill=tk.X)
+        self._detail_title.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        SoftButton(
+            title_row,
+            text="⧉",
+            style="Ghost.TButton",
+            command=lambda: self._copy_detail_field("profile"),
+            width=3,
+        ).pack(side=tk.RIGHT, padx=(4, 0))
         self._detail_badge = StatusBadge(self._detail_content, text="", kind="muted", bg=StyleManager.BG_CARD)
         self._detail_badge.pack(anchor="w", pady=(4, 6))
         self._detail_status = tk.Label(
@@ -1833,6 +1874,7 @@ class AppChecker(tk.Tk):
         self._detail_fields.pack(fill=tk.X)
         self._detail_field_vars: dict[str, tk.Label] = {}
         self._detail_secrets: dict[str, str] = {
+            "profile": "",
             "uuid": "",
             "password": "",
             "two_fa": "",
@@ -1908,9 +1950,18 @@ class AppChecker(tk.Tk):
         SoftButton(actions, text="Открыть профиль", style="Accent.TButton", command=self.start_open_octo).pack(
             fill=tk.X, pady=(0, 4)
         )
+        SoftButton(actions, text="Проверить запуск", style="Ghost.TButton", command=self.start_check_launch).pack(
+            fill=tk.X, pady=(0, 4)
+        )
         SoftButton(actions, text="Открыть сайты", style="Secondary.TButton", command=self.start_open_quick_sites).pack(
             fill=tk.X, pady=(0, 4)
         )
+        SoftButton(
+            actions,
+            text="Пароли приложений",
+            style="Secondary.TButton",
+            command=self.start_open_app_passwords,
+        ).pack(fill=tk.X, pady=(0, 4))
         SoftButton(actions, text="В тестовый", style="Accent.TButton", command=self.mark_selected_sent_to_test).pack(
             fill=tk.X, pady=(0, 4)
         )
@@ -2004,6 +2055,12 @@ class AppChecker(tk.Tk):
             text="Открыть с расширением",
             style="Accent.TButton",
             command=self.start_open_farm,
+        ).pack(side=tk.LEFT, padx=(gap, 0))
+        SoftButton(
+            farm_bulk,
+            text="Проверить запуск",
+            style="Ghost.TButton",
+            command=self.start_check_farm_launch,
         ).pack(side=tk.LEFT, padx=(gap, 0))
 
         farm_card = StyleManager.card_frame(farm_page, padx=10, pady=8, radius=StyleManager.RADIUS_MEDIUM)
@@ -2389,6 +2446,8 @@ class AppChecker(tk.Tk):
                 uploaded_at=local.uploaded_at,
                 moderation_sent_at=local.moderation_sent_at,
                 last_checked_at=local.last_checked_at,
+                check_status=getattr(local, "check_status", "") or "",
+                check_error=getattr(local, "check_error", "") or "",
                 browser_type=getattr(local, "browser_type", BROWSER_OCTO) or BROWSER_OCTO,
                 password=getattr(local, "password", "") or "",
                 two_fa=getattr(local, "two_fa", "") or "",
@@ -2821,6 +2880,7 @@ class AppChecker(tk.Tk):
             ToastNotification.show(self, "Нечего копировать", kind="warning")
             return
         labels = {
+            "profile": "Профиль",
             "uuid": "Profile ID",
             "password": "Пароль",
             "two_fa": "2FA код",
@@ -2886,6 +2946,7 @@ class AppChecker(tk.Tk):
                 self._detail_empty.pack(fill=tk.BOTH, expand=True)
             self._detail_uuid_full = ""
             self._detail_secrets = {
+                "profile": "",
                 "uuid": "",
                 "password": "",
                 "two_fa": "",
@@ -2907,6 +2968,7 @@ class AppChecker(tk.Tk):
         developer_id = str(row.get("developer_id") or "") or parse_play_developer_id(str(row.get("url") or ""))
         self._detail_uuid_full = uuid
         self._detail_secrets = {
+            "profile": "" if profile == "—" else profile,
             "uuid": "" if uuid == "—" else uuid,
             "password": password,
             "two_fa": "",
@@ -2965,8 +3027,14 @@ class AppChecker(tk.Tk):
             tk.Label(self._detail_tags, text=tag_text, bg=chip_bg, fg=chip_fg, font=("Segoe UI", 8, "bold"), padx=8, pady=3).pack(side=tk.LEFT, padx=(0, 6), pady=2)
 
         activity_lines = []
-        if row.get("last_checked_at") and row.get("last_checked_at") not in {"", "—"}:
-            activity_lines.append(f"Проверка · {row.get('last_checked_at')}")
+        check_status = str(row.get("check_status") or "").strip()
+        check_error = str(row.get("check_error") or "").strip()
+        if check_status or (row.get("last_checked_at") and row.get("last_checked_at") not in {"", "—"}):
+            stamp = row.get("last_checked_at") or "—"
+            label = check_status or "проверена"
+            activity_lines.append(f"Проверка · {label} · {stamp}")
+        if check_error and check_error not in {"—"}:
+            activity_lines.append(f"Ошибка · {check_error}")
         if row.get("moderation_sent_at") and row.get("moderation_sent_at") not in {"", "—"}:
             activity_lines.append(f"Модерация · {row.get('moderation_sent_at')}")
         if row.get("octo"):
@@ -3689,6 +3757,29 @@ class AppChecker(tk.Tk):
         ).start()
         self.after(100, lambda: self._poll_queue(total=len(selected), done=0))
 
+    def start_check_launch(self) -> None:
+        if self._is_busy:
+            return
+
+        if not self._targets:
+            text = self.input_text.get("1.0", tk.END).strip()
+            if not text:
+                messagebox.showerror(
+                    "Ошибка",
+                    "Сначала загрузите консоли кнопкой «Загрузить с сайта» или «Загрузить вручную»",
+                )
+                return
+
+        selected = self._selected_or_loaded_targets()
+        config = load_config()
+        self.set_busy(True, f"Проверяю запуск: 0/{len(selected)}")
+        threading.Thread(
+            target=self._check_launch_worker,
+            args=(selected, config),
+            daemon=True,
+        ).start()
+        self.after(100, lambda: self._poll_queue(total=len(selected), done=0))
+
     def _selected_detail_target(self) -> CheckTarget | None:
         """Single console currently highlighted in the consoles list (detail panel)."""
         panel = getattr(self, "console_panel", None)
@@ -3704,25 +3795,32 @@ class AppChecker(tk.Tk):
 
     def start_open_quick_sites(self) -> None:
         """Open privacy-policy + Google Account tabs in an already-running profile only."""
+        self._start_open_profile_urls(QUICK_SITE_URLS, title="Открыть сайты")
+
+    def start_open_app_passwords(self) -> None:
+        """Open Google App Passwords in the already-running profile."""
+        self._start_open_profile_urls((APP_PASSWORDS_URL,), title="Пароли приложений")
+
+    def _start_open_profile_urls(self, urls: tuple[str, ...] | list[str], *, title: str) -> None:
         if self._is_busy:
             return
         target = self._selected_detail_target()
         if target is None:
             messagebox.showinfo(
-                "Открыть сайты",
-                "Выберите консоль слева, затем нажмите «Открыть сайты».\n"
+                title,
+                f"Выберите консоль слева, затем нажмите «{title}».\n"
                 "Профиль должен быть уже открыт («Открыть профиль»).",
             )
             return
         if not target.uuid or target.uuid == "—":
-            messagebox.showerror("Открыть сайты", f"У «{target.profile}» нет Profile ID.")
+            messagebox.showerror(title, f"У «{target.profile}» нет Profile ID.")
             return
 
         config = load_config()
-        self.set_busy(True, f"Открываю сайты · {target.profile}")
+        self.set_busy(True, f"{title} · {target.profile}")
         threading.Thread(
             target=self._open_quick_sites_worker,
-            args=(target, config),
+            args=(target, config, tuple(urls), title),
             daemon=True,
         ).start()
         self.after(100, self._poll_queue)
@@ -3788,7 +3886,13 @@ class AppChecker(tk.Tk):
         else:
             ToastNotification.show(self, "Локальный тестовый статус не найден", kind="info")
 
-    def _open_quick_sites_worker(self, target: CheckTarget, config: Config) -> None:
+    def _open_quick_sites_worker(
+        self,
+        target: CheckTarget,
+        config: Config,
+        urls: tuple[str, ...] | list[str] | None = None,
+        title: str = "Открыть сайты",
+    ) -> None:
         try:
             provider = normalize_browser_type(
                 getattr(target, "browser_type", "") or detect_browser_type(profile=target.profile)
@@ -3797,14 +3901,14 @@ class AppChecker(tk.Tk):
             ok, message = open_quick_sites_in_running_profile(
                 browser_type=provider,
                 profile_id=target.uuid,
-                urls=QUICK_SITE_URLS,
+                urls=urls or QUICK_SITE_URLS,
                 dolphin_local_api=config.dolphin_local_api,
                 dolphin_token=config.dolphin_api_token,
                 octo_local_api=config.octo_local_api,
             )
-            self._queue.put(("quick_sites_done", (ok, message, target.profile)))
+            self._queue.put(("quick_sites_done", (ok, message, target.profile, title)))
         except Exception as error:
-            self._queue.put(("quick_sites_done", (False, str(error), target.profile)))
+            self._queue.put(("quick_sites_done", (False, str(error), target.profile, title)))
 
     def start_open_from_results(self) -> None:
         """Open selected/checked verification-result consoles in Octo or Dolphin."""
@@ -3902,6 +4006,8 @@ class AppChecker(tk.Tk):
                 try:
                     self._queue.put(("check_result", future.result()))
                 except Exception as error:
+                    target.check_status = "Ошибка"
+                    target.check_error = str(error)
                     self._queue.put((
                         "check_result",
                         CheckResult(target, "Ошибка", [], "Сбой проверки", str(error), checked_at=now_timestamp()),
@@ -3990,6 +4096,42 @@ class AppChecker(tk.Tk):
         threading.Thread(target=self._open_farm_worker, args=(targets, config), daemon=True).start()
         self.after(100, lambda: self._poll_queue(total=len(targets), done=0))
 
+    def start_check_farm_launch(self) -> None:
+        if self._is_busy:
+            return
+        panel = getattr(self, "farm_panel", None)
+        if panel is None:
+            return
+        checked = panel.get_checked_items() or panel.get_selected_items()
+        if not checked:
+            messagebox.showinfo(
+                "Фарм",
+                "Отметьте или выберите консоли, затем нажмите «Проверить запуск».",
+                parent=self._dialog_parent(),
+            )
+            return
+        ids = {str(item.get("id") or "") for item in checked}
+        targets = [t for t in self._farm_targets if str(t.console_id) in ids]
+        if not targets:
+            messagebox.showinfo("Фарм", "Нет выбранных профилей для проверки.", parent=self._dialog_parent())
+            return
+        config = load_config()
+        self.set_busy(True, f"Фарм: проверяю запуск 0/{len(targets)}")
+        threading.Thread(target=self._check_farm_launch_worker, args=(targets, config), daemon=True).start()
+        self.after(100, lambda: self._poll_queue(total=len(targets), done=0))
+
+    def _farm_as_check_target(self, target) -> CheckTarget:
+        return CheckTarget(
+            url=getattr(target, "url", "") or "",
+            profile=getattr(target, "profile", "") or "",
+            console_id=str(getattr(target, "console_id", "") or ""),
+            upload_status=str(getattr(target, "upload_status", "") or ""),
+            uuid=str(getattr(target, "uuid", "") or "—"),
+            octo_status=str(getattr(target, "octo_status", "") or "—"),
+            browser_type=str(getattr(target, "browser_type", BROWSER_OCTO) or BROWSER_OCTO),
+            login_email=str(getattr(target, "email", "") or ""),
+        )
+
     def _open_farm_worker(self, targets: list, config: Config) -> None:
         from urllib.parse import urlsplit
 
@@ -3997,17 +4139,7 @@ class AppChecker(tk.Tk):
 
         uuid_cache: dict[str, str] = {}
         for target in targets:
-            # Adapt FarmTarget → CheckTarget-shaped object for open_console_in_browser
-            proxy = CheckTarget(
-                url=getattr(target, "url", "") or "",
-                profile=getattr(target, "profile", "") or "",
-                console_id=str(getattr(target, "console_id", "") or ""),
-                upload_status=str(getattr(target, "upload_status", "") or ""),
-                uuid=str(getattr(target, "uuid", "") or "—"),
-                octo_status=str(getattr(target, "octo_status", "") or "—"),
-                browser_type=str(getattr(target, "browser_type", BROWSER_OCTO) or BROWSER_OCTO),
-                login_email=str(getattr(target, "email", "") or ""),
-            )
+            proxy = self._farm_as_check_target(target)
             label = browser_label(proxy.browser_type)
             self._queue.put(("farm_open_start", (proxy.console_id, f"Запуск {label}…")))
             resolve_target_profile_id(proxy, config, uuid_cache)
@@ -4036,12 +4168,13 @@ class AppChecker(tk.Tk):
                         local_token = config.dolphin_api_token
                     else:
                         local_port = str(urlsplit(config.octo_local_api).port or 58888)
+                    profile_id = proxy.uuid if proxy.uuid and proxy.uuid != "—" else ""
                     pushed, push_detail = push_onboarding_config_via_cdp(
                         endpoint,
                         api_base=config.crm_api_base,
                         bearer=config.crm_integration_token,
                         account_id=proxy.console_id,
-                        profile_uuid=proxy.uuid if normalize_browser_type(proxy.browser_type) == BROWSER_OCTO else "",
+                        profile_uuid=profile_id,
                         local_api_port=local_port,
                         local_api_token=local_token,
                         provider=proxy.browser_type,
@@ -4071,6 +4204,36 @@ class AppChecker(tk.Tk):
             target.octo_status = message
             self._queue.put(("octo_result", (target.console_id, "Открыто" if ok else "Ошибка", message)))
         self._queue.put(("octo_done", None))
+
+    def _check_launch_worker(self, targets: list[CheckTarget], config: Config) -> None:
+        uuid_cache: dict[str, str] = {}
+        for target in targets:
+            label = browser_label(
+                getattr(target, "browser_type", BROWSER_OCTO) or detect_browser_type(profile=target.profile)
+            )
+            self._queue.put(("launch_check_start", (target.console_id, "Проверка", f"запрос в {label}...")))
+            ok, message = check_console_can_launch(target, config, uuid_cache)
+            target.octo_status = message
+            self._queue.put(("launch_check_result", (target.console_id, "Готово" if ok else "Ошибка", message)))
+        self._queue.put(("launch_check_done", None))
+
+    def _check_farm_launch_worker(self, targets: list, config: Config) -> None:
+        uuid_cache: dict[str, str] = {}
+        for target in targets:
+            proxy = self._farm_as_check_target(target)
+            label = browser_label(proxy.browser_type)
+            self._queue.put(("farm_check_start", (proxy.console_id, f"Проверка {label}…")))
+            ok, message = check_console_can_launch(proxy, config, uuid_cache)
+            target.uuid = proxy.uuid
+            target.browser_type = proxy.browser_type
+            target.octo_status = message
+            self._queue.put(
+                (
+                    "farm_check_result",
+                    (proxy.console_id, "Готово" if ok else "Ошибка", message),
+                )
+            )
+        self._queue.put(("farm_check_done", None))
 
     def _check_octo_api_worker(self) -> None:
         config = load_config()
@@ -4182,22 +4345,21 @@ class AppChecker(tk.Tk):
                 self._update_stat_cards()
                 return
 
-            elif event == "octo_result":
+            elif event in {"octo_result", "launch_check_result"}:
                 done += 1
                 console_id, status, details = payload
                 self._update_octo_status(console_id, status, details)
-                self.status_label.configure(text=f"Открываю в Octo: {done}/{total}")
-                self.quick_stat_label.configure(text=f"Открыто: {done}/{total}")
+                verb = "Проверяю запуск" if event == "launch_check_result" else "Открываю в Octo"
+                self.status_label.configure(text=f"{verb}: {done}/{total}")
+                self.quick_stat_label.configure(text=f"{verb}: {done}/{total}")
 
-            elif event == "octo_start":
+            elif event in {"octo_start", "launch_check_start"}:
                 console_id, status, details = payload
-                for target in self._targets:
-                    if target.console_id == console_id:
-                        target.octo_status = f"{status}: {details}"
-                        break
+                self._update_octo_status(console_id, status, details)
 
-            elif event == "octo_done":
-                self.set_busy(False, f"Octo: готово {done}/{total}")
+            elif event in {"octo_done", "launch_check_done"}:
+                label = "Проверка запуска" if event == "launch_check_done" else "Octo"
+                self.set_busy(False, f"{label}: готово {done}/{total}")
                 return
 
             elif event == "farm_load_done":
@@ -4216,28 +4378,34 @@ class AppChecker(tk.Tk):
                     pass
                 return
 
-            elif event == "farm_open_start":
+            elif event in {"farm_open_start", "farm_check_start"}:
                 console_id, details = payload
                 if hasattr(self, "farm_panel"):
                     self.farm_panel.patch_row(str(console_id), octo=str(details))
                 self.status_label.configure(text=f"Фарм · {console_id}: {details}")
 
-            elif event == "farm_open_result":
+            elif event in {"farm_open_result", "farm_check_result"}:
                 done += 1
                 console_id, status, details = payload
-                if hasattr(self, "farm_panel"):
-                    self.farm_panel.patch_row(str(console_id), octo=f"{status}: {details}")
+                octo_text = f"{status}: {details}"
+                patch: dict[str, str] = {"octo": octo_text}
                 for target in self._farm_targets:
                     if str(target.console_id) == str(console_id):
-                        target.octo_status = f"{status}: {details}"
+                        target.octo_status = octo_text
+                        if getattr(target, "uuid", ""):
+                            patch["uuid"] = str(target.uuid)
                         break
-                self.status_label.configure(text=f"Фарм: открываю {done}/{total}")
-                self.quick_stat_label.configure(text=f"Фарм открыто: {done}/{total}")
+                if hasattr(self, "farm_panel"):
+                    self.farm_panel.patch_row(str(console_id), **patch)
+                verb = "проверяю запуск" if event == "farm_check_result" else "открываю"
+                self.status_label.configure(text=f"Фарм: {verb} {done}/{total}")
+                self.quick_stat_label.configure(text=f"Фарм {verb}: {done}/{total}")
 
-            elif event == "farm_open_done":
-                self.set_busy(False, f"Фарм: готово {done}/{total}")
+            elif event in {"farm_open_done", "farm_check_done"}:
+                label = "проверка запуска" if event == "farm_check_done" else "готово"
+                self.set_busy(False, f"Фарм: {label} {done}/{total}")
                 try:
-                    ToastNotification.show(self, f"Фарм: готово {done}/{total}", kind="success")
+                    ToastNotification.show(self, f"Фарм: {label} {done}/{total}", kind="success")
                 except Exception:
                     pass
                 return
@@ -4254,9 +4422,15 @@ class AppChecker(tk.Tk):
                 return
 
             elif event == "quick_sites_done":
-                ok, message, profile = payload if isinstance(payload, tuple) else (False, str(payload), "")
-                self.set_busy(False, "Сайты открыты" if ok else "Сайты не открыты")
-                title = f"Открыть сайты · {profile}" if profile else "Открыть сайты"
+                if isinstance(payload, tuple) and len(payload) >= 4:
+                    ok, message, profile, action_title = payload[0], payload[1], payload[2], payload[3]
+                elif isinstance(payload, tuple):
+                    ok, message, profile = payload[0], payload[1], payload[2] if len(payload) > 2 else ""
+                    action_title = "Открыть сайты"
+                else:
+                    ok, message, profile, action_title = False, str(payload), "", "Открыть сайты"
+                self.set_busy(False, f"{action_title}: готово" if ok else f"{action_title}: ошибка")
+                title = f"{action_title} · {profile}" if profile else str(action_title)
                 if ok:
                     ToastNotification.show(self, str(message), kind="success")
                 else:
@@ -4379,6 +4553,18 @@ class AppChecker(tk.Tk):
 
         self.console_panel.patch_row(console_id, **patch)
 
+        fields = getattr(self, "_detail_field_vars", None) or {}
+        selected = self._selected_detail_target() if hasattr(self, "_selected_detail_target") else None
+        if selected is not None and str(selected.console_id) == str(console_id):
+            if "octo" in fields:
+                fields["octo"].configure(text=octo_text)
+            if "uuid" in fields and selected.uuid:
+                uuid = str(selected.uuid)
+                fields["uuid"].configure(
+                    text=uuid if len(uuid) <= 22 else f"{uuid[:10]}…{uuid[-8:]}",
+                    fg=StyleManager.TEXT_UUID,
+                )
+
     def _add_result(self, result: CheckResult) -> None:
         if not hasattr(self, "_last_results"):
             self._last_results = []
@@ -4421,6 +4607,8 @@ class AppChecker(tk.Tk):
         self.console_panel.patch_row(
             result.target.console_id,
             last_checked_at=result.target.last_checked_at or result.checked_at or "—",
+            check_status=result.status,
+            check_error=result.error or "",
         )
 
     def _update_summary_label(self) -> None:

@@ -312,6 +312,7 @@ class TopBar(tk.Frame):
         menu.add_command("Загрузить CSV", self.app.import_from_csv, icon="upload")
         menu.add_command("Ручной ввод", lambda: self.app._activate_nav("import"), icon="edit")
         menu.add_command("Открыть профиль", self.app.start_open_octo, icon="external")
+        menu.add_command("Проверить запуск", self.app.start_check_launch, icon="check")
         menu.add_command("Экспорт CSV", self.app.export_to_csv, icon="download")
         menu.add_separator()
 

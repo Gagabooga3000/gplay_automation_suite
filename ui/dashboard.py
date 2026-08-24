@@ -11,6 +11,29 @@ from .icons import IconStore
 from .theme import SoftButton, StyleManager
 
 
+def check_status_kind(status: str) -> str:
+    text = (status or "").strip().lower()
+    if text in {"ошибка", "error"}:
+        return "error"
+    if text == "есть":
+        return "ok"
+    if text == "нет":
+        return "unchecked"
+    return status_kind_from_text(status)
+
+
+def is_check_error_row(row: dict) -> bool:
+    status = str(row.get("check_status") or "").strip().lower()
+    if status in {"ошибка", "error"}:
+        return True
+    error = str(row.get("check_error") or "").strip()
+    return bool(error and error not in {"—"})
+
+
+def is_check_exists_row(row: dict) -> bool:
+    return str(row.get("check_status") or "").strip().lower() == "есть"
+
+
 class StatCardsBar(ttk.Frame):
     META = {
         "total": ("monitor", StyleManager.ACCENT_PURPLE, "Всего консолей"),
@@ -65,6 +88,8 @@ class DashboardList(ttk.Frame):
         ("uuid", "Profile ID", 160, True),
         ("upload_status", "Статус", 110, False),
         ("octo", "Запуск", 120, False),
+        ("check_status", "Проверка", 90, False),
+        ("check_error", "Ошибка", 180, True),
         ("last_checked_at", "Проверено", 120, False),
     )
     RESULT_COLUMNS = (
@@ -136,6 +161,7 @@ class DashboardList(ttk.Frame):
                 ("publication", "В публикации", StyleManager.ACCENT_PURPLE),
                 ("test", "В тестовый", StyleManager.ACCENT_TEAL),
                 ("ok", "Проверено", StyleManager.ACCENT_EMERALD),
+                ("exists", "Есть", StyleManager.ACCENT_BLUE),
                 ("error", "Ошибка", StyleManager.ACCENT_RED),
                 ("unchecked", "Не проверено", StyleManager.ACCENT_BLUE),
             ):
@@ -371,6 +397,14 @@ class DashboardList(ttk.Frame):
                     values_list.append(text if len(text) <= 18 else f"{text[:8]}…{text[-6:]}")
                 elif key == status_key:
                     values_list.append(self._format_status_cell(status_value, kind))
+                elif key == "check_status":
+                    check_value = str(value or "").strip()
+                    values_list.append(
+                        self._format_status_cell(check_value, check_status_kind(check_value)) if check_value else "—"
+                    )
+                elif key == "check_error":
+                    error_text = str(value or "").strip()
+                    values_list.append(error_text if error_text and error_text != "—" else "—")
                 else:
                     values_list.append(value)
             zebra_tags = tuple(tag for tag in self.tree.item(iid, "tags") if tag in {"odd", "even"})
@@ -423,8 +457,10 @@ class DashboardList(ttk.Frame):
                 return kind == "publication"
             if self._status_filter == "test":
                 return kind == "test"
+            if self._status_filter == "exists":
+                return is_check_exists_row(row)
             if self._status_filter == "error":
-                return kind in {"error", "ban"}
+                return kind in {"error", "ban"} or is_check_error_row(row)
             return kind == self._status_filter
         status = str(row.get("status") or "")
         status_l = status.lower()
@@ -463,6 +499,7 @@ class DashboardList(ttk.Frame):
                 "publication": 0,
                 "test": 0,
                 "ok": 0,
+                "exists": 0,
                 "error": 0,
                 "unchecked": 0,
             }
@@ -474,8 +511,10 @@ class DashboardList(ttk.Frame):
                     counts["publication"] += 1
                 elif kind == "test":
                     counts["test"] += 1
-                elif kind in {"error", "ban"}:
+                if kind in {"error", "ban"} or is_check_error_row(row):
                     counts["error"] += 1
+                if is_check_exists_row(row):
+                    counts["exists"] += 1
                 if not row.get("last_checked_at") or row.get("last_checked_at") in {"", "—"}:
                     counts["unchecked"] += 1
                 elif kind not in {"error", "ban", "test"}:
@@ -486,6 +525,7 @@ class DashboardList(ttk.Frame):
                 "publication": f"В публикации {counts['publication']}",
                 "test": f"В тестовый {counts['test']}",
                 "ok": f"Проверено {counts['ok']}",
+                "exists": f"Есть {counts['exists']}",
                 "error": f"Ошибка {counts['error']}",
                 "unchecked": f"Не проверено {counts['unchecked']}",
             }
@@ -562,6 +602,14 @@ class DashboardList(ttk.Frame):
                 values.append(text if len(text) <= 18 else f"{text[:8]}…{text[-6:]}")
             elif key == status_key:
                 values.append(self._format_status_cell(status_value, kind))
+            elif key == "check_status":
+                check_value = str(value or "").strip()
+                values.append(
+                    self._format_status_cell(check_value, check_status_kind(check_value)) if check_value else "—"
+                )
+            elif key == "check_error":
+                error_text = str(value or "").strip()
+                values.append(error_text if error_text and error_text != "—" else "—")
             else:
                 values.append(value)
         tags = ("even" if zebra % 2 else "odd",)

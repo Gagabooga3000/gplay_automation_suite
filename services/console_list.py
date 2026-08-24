@@ -15,6 +15,8 @@ class ConsoleLike(Protocol):
     octo_status: str
     moderation_sent_at: str
     last_checked_at: str
+    check_status: str
+    check_error: str
     url: str
     browser_type: str
     password: str
@@ -44,6 +46,8 @@ def targets_to_rows(targets: list[Any]) -> list[dict[str, object]]:
                 "octo": getattr(target, "octo_status", "") or "",
                 "moderation_sent_at": target.moderation_sent_at or "—",
                 "last_checked_at": target.last_checked_at or "—",
+                "check_status": getattr(target, "check_status", "") or "",
+                "check_error": getattr(target, "check_error", "") or "",
                 "url": target.url,
                 "password": getattr(target, "password", "") or "",
                 "two_fa": getattr(target, "two_fa", "") or "",

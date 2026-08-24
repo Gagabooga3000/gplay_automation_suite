@@ -486,7 +486,8 @@ def build_onboarding_configure_url(
     )
     token = encode_onboarding_hash(payload)
     base = (landing_url or "http://127.0.0.1/").rstrip("/")
-    return f"{base}/#farmchel-onboard={token}"
+    # Query param — not hash. CDP /json/new strips raw '#' as request fragment.
+    return f"{base}/?farmchel-onboard={token}"
 
 
 def _serve_onboarding_bridge(payload_hash: str, *, lifetime_sec: float = 12.0) -> tuple[str, object]:
@@ -502,7 +503,10 @@ def _serve_onboarding_bridge(payload_hash: str, *, lifetime_sec: float = 12.0) -
 <body>
 <p style="font:14px sans-serif;color:#444">Настройка расширения… можно закрыть вкладку.</p>
 <script>
-location.replace(location.pathname + '#farmchel-onboard={payload_hash}');
+// Also set hash for older content-script builds; primary token is in ?query=.
+if (!location.hash) {{
+  location.hash = 'farmchel-onboard={payload_hash}';
+}}
 </script>
 </body></html>
 """
@@ -533,7 +537,7 @@ location.replace(location.pathname + '#farmchel-onboard={payload_hash}');
             pass
 
     threading.Thread(target=_shutdown_later, daemon=True).start()
-    return f"http://127.0.0.1:{port}/", server
+    return f"http://127.0.0.1:{port}/?farmchel-onboard={payload_hash}", server
 
 
 def load_extension_via_cdp(endpoint: str, extension_path: str) -> tuple[bool, str]:
@@ -576,6 +580,58 @@ def load_extension_via_cdp(endpoint: str, extension_path: str) -> tuple[bool, st
     return False, str(err)[:220]
 
 
+def push_onboarding_via_extension_page(
+    endpoint: str,
+    *,
+    extension_path: str,
+    token: str,
+) -> tuple[bool, str]:
+    """Open chrome-extension://…/onboard.html?farmchel-onboard=… via Playwright CDP."""
+    import subprocess
+    from pathlib import Path
+
+    from services.antidetect import cdp_http_base, resolve_onboarding_extension_path
+
+    path = resolve_onboarding_extension_path(extension_path)
+    if not path:
+        return False, "Нет папки расширения"
+    cdp = cdp_http_base(endpoint)
+    if not cdp:
+        return False, "Нет CDP"
+    script = Path(__file__).resolve().parents[1] / "src" / "push-onboard-cdp.mjs"
+    if not script.is_file():
+        return False, "Нет src/push-onboard-cdp.mjs"
+    try:
+        proc = subprocess.run(
+            ["node", str(script), f"--cdp={cdp}", f"--path={path}", f"--token={token}"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=str(script.parent.parent),
+        )
+    except FileNotFoundError:
+        return False, "Node.js не найден"
+    except Exception as error:
+        return False, str(error)
+    raw = (proc.stdout or proc.stderr or "").strip()
+    line = raw.splitlines()[-1] if raw else "{}"
+    try:
+        data = json.loads(line)
+    except Exception:
+        data = {"ok": False, "error": raw[:220] or f"exit {proc.returncode}"}
+    if proc.returncode == 0 and data.get("ok"):
+        status = str(data.get("status") or "").strip()
+        ext_id = str(data.get("extensionId") or "")
+        note = "onboard page OK"
+        if status:
+            note += f" · {status[:120]}"
+        if ext_id:
+            note += f" · {ext_id}"
+        return True, note
+    err = data.get("error") or data.get("status") or raw or f"exit {proc.returncode}"
+    return False, str(err)[:220]
+
+
 def push_onboarding_config_via_cdp(
     endpoint: str,
     *,
@@ -589,17 +645,16 @@ def push_onboarding_config_via_cdp(
     extension_path: str = "",
 ) -> tuple[bool, str]:
     """
-    1) Load unpacked extension via CDP (does not open CRM).
-    2) Open a local 127.0.0.1 bridge page so content-script gets bearer + accountId.
+    1) Prefer chrome-extension://onboard.html (writes storage + loads account).
+    2) Fallback: local 127.0.0.1 bridge for content-script.
     """
     notes: list[str] = []
-    loaded, load_detail = load_extension_via_cdp(endpoint, extension_path)
-    notes.append(load_detail if loaded else f"loadUnpacked: {load_detail}")
 
     if not str(bearer or "").strip():
-        return loaded, "; ".join(notes) + "; без токена — только загрузка расширения"
+        loaded, load_detail = load_extension_via_cdp(endpoint, extension_path)
+        return loaded, load_detail + "; без токена — только загрузка расширения"
     if not str(account_id or "").strip():
-        return loaded, "; ".join(notes) + "; нет account id"
+        return False, "нет account id"
 
     payload = build_onboarding_payload(
         api_base=api_base,
@@ -611,14 +666,24 @@ def push_onboarding_config_via_cdp(
         provider=provider,
     )
     token = encode_onboarding_hash(payload)
+
+    direct_ok, direct_detail = push_onboarding_via_extension_page(
+        endpoint,
+        extension_path=extension_path,
+        token=token,
+    )
+    notes.append(direct_detail if direct_ok else f"ext-page: {direct_detail}")
+    if direct_ok:
+        return True, "; ".join(notes)
+
+    # Fallback: localhost bridge (content script) — query param, not hash.
     landing, server = _serve_onboarding_bridge(token)
     try:
         ok, detail = open_url_via_cdp(endpoint, landing, timeout=12.0)
         if not ok:
-            return loaded, "; ".join(notes) + f"; bridge: {detail}"
-        notes.append("token/account переданы локально")
-        # Give content-script a moment before the server dies.
-        time.sleep(1.2)
+            return False, "; ".join(notes) + f"; bridge: {detail}"
+        notes.append("token/account переданы локально (bridge)")
+        time.sleep(2.5)
         return True, "; ".join(notes)
     finally:
         try:

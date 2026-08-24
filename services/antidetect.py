@@ -20,6 +20,7 @@ QUICK_SITE_URLS = (
     "https://app-privacy-policy-generator.firebaseapp.com/",
     "https://myaccount.google.com/",
 )
+APP_PASSWORDS_URL = "https://myaccount.google.com/apppasswords"
 
 DOLPHIN_ID_RE = re.compile(r"^\d{3,}$")
 OCTO_UUID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
@@ -221,23 +222,26 @@ def ensure_dolphin_auth(
 
 
 def extract_dolphin_endpoint(payload: Any) -> str:
-    """Build CDP URL from Dolphin start response (port + wsEndpoint)."""
+    """Build CDP URL from Dolphin start/profile response (port + wsEndpoint)."""
     if not isinstance(payload, dict):
         return ""
-    automation = payload.get("automation") or payload.get("data") or {}
+    nested = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    automation = payload.get("automation") or (nested.get("automation") if isinstance(nested, dict) else {}) or {}
     if not isinstance(automation, dict):
         automation = {}
-    port = automation.get("port") or payload.get("port")
+    port = automation.get("port") or payload.get("port") or nested.get("port")
     ws_endpoint = (
         automation.get("wsEndpoint")
         or automation.get("ws_endpoint")
         or payload.get("wsEndpoint")
+        or nested.get("wsEndpoint")
         or ""
     )
-    if port and ws_endpoint:
-        path = str(ws_endpoint)
-        if not path.startswith("/"):
-            path = f"/{path}"
+    ws_text = str(ws_endpoint or "").strip()
+    if ws_text.startswith(("ws://", "wss://", "http://", "https://")):
+        return ws_text
+    if port and ws_text:
+        path = ws_text if ws_text.startswith("/") else f"/{ws_text}"
         return f"ws://127.0.0.1:{port}{path}"
     if port:
         return f"http://127.0.0.1:{port}"
@@ -257,6 +261,9 @@ def _update_env_value(path: Path, key: str, value: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+_DOLPHIN_CDP_BY_ID: dict[str, str] = {}
+
+
 def save_dolphin_cdp_env(profile_id: str, endpoint: str, *, env_path: Path | None = None) -> None:
     """Persist Dolphin CDP binding for Playwright attach (same keys as dolphin-start.mjs)."""
     path = env_path or ENV_PATH
@@ -264,6 +271,9 @@ def save_dolphin_cdp_env(profile_id: str, endpoint: str, *, env_path: Path | Non
     endpoint = str(endpoint or "").strip()
     if not profile_id or not endpoint:
         return
+    normalized = normalize_profile_id(profile_id, BROWSER_DOLPHIN)
+    if normalized != "—":
+        _DOLPHIN_CDP_BY_ID[normalized] = endpoint
     _update_env_value(path, "BROWSER_PROVIDER", "dolphin")
     _update_env_value(path, "DOLPHIN_CDP_URL", endpoint)
     _update_env_value(path, "DOLPHIN_PROFILE_ID", profile_id)
@@ -287,8 +297,13 @@ def read_dolphin_cdp_env(*, env_path: Path | None = None) -> tuple[str, str]:
     return profile_id, endpoint
 
 
-def clear_dolphin_cdp_env(*, env_path: Path | None = None) -> None:
+def clear_dolphin_cdp_env(*, env_path: Path | None = None, profile_id: str = "") -> None:
     """Drop stale Dolphin CDP bindings so a zombie port cannot fake 'profile open'."""
+    wanted = normalize_profile_id(profile_id, BROWSER_DOLPHIN) if profile_id else "—"
+    if wanted != "—":
+        _DOLPHIN_CDP_BY_ID.pop(wanted, None)
+    else:
+        _DOLPHIN_CDP_BY_ID.clear()
     path = env_path or ENV_PATH
     _update_env_value(path, "DOLPHIN_CDP_URL", "")
     _update_env_value(path, "DOLPHIN_PROFILE_ID", "")
@@ -319,30 +334,32 @@ def dolphin_cdp_alive(endpoint: str, *, timeout: float = 2.5) -> bool:
 
 
 def ensure_dolphin_attach_ready(profile_id: str) -> tuple[bool, str]:
-    """Check that .env FILE CDP is alive and bound to THIS Dolphin profile id."""
+    """Check that cached / .env CDP is alive and bound to THIS Dolphin profile id."""
     wanted = normalize_profile_id(profile_id, BROWSER_DOLPHIN)
     if wanted == "—":
         return False, "Нет Dolphin Profile ID"
+    cached = _DOLPHIN_CDP_BY_ID.get(wanted, "")
+    if cached and dolphin_cdp_alive(cached):
+        return True, cached
     saved_id, endpoint = read_dolphin_cdp_env()
-    if saved_id and saved_id != wanted:
-        # Hard cut — never let a previous console's CDP ride along after profile switch.
-        clear_dolphin_cdp_env()
+    saved_norm = normalize_profile_id(saved_id, BROWSER_DOLPHIN) if saved_id else "—"
+    if saved_norm != "—" and saved_norm != wanted:
         return False, (
             f"CDP был от другого профиля ({saved_id}), нужен {wanted}. "
-            "Старый CDP сброшен — запускаю нужный профиль заново."
+            "Откройте нужный профиль кнопкой «Открыть профиль»."
         )
-    if not endpoint or not saved_id:
-        clear_dolphin_cdp_env()
+    if not endpoint or saved_norm == "—":
         return False, (
             "Нет CDP для этого Dolphin-профиля.\n"
-            "Сначала «1. Открыть профиль», затем «2. Заполнить»."
+            "Сначала «Открыть профиль», затем повторите."
         )
     if not dolphin_cdp_alive(endpoint):
-        clear_dolphin_cdp_env()
+        _DOLPHIN_CDP_BY_ID.pop(wanted, None)
         return False, (
             f"CDP профиля {wanted} не отвечает ({endpoint}).\n"
             "Профиль закрыт или открыт без automation. Откройте его снова через программу."
         )
+    _DOLPHIN_CDP_BY_ID[wanted] = endpoint
     return True, endpoint
 
 
@@ -353,6 +370,7 @@ def _dolphin_start_request(
     profile_id: str,
     automation: bool,
     headless: bool,
+    timeout: float = 120,
 ) -> tuple[requests.Response, Any]:
     params: dict[str, int] = {}
     if automation:
@@ -360,12 +378,33 @@ def _dolphin_start_request(
     if headless:
         params["headless"] = 1
     start_url = f"{dolphin_local_base(local_api)}/browser_profiles/{profile_id}/start"
-    response = session.get(start_url, params=params or None, timeout=120)
+    response = session.get(start_url, params=params or None, timeout=timeout)
     try:
         data = response.json() if response.content else {}
     except Exception:
         data = {}
     return response, data
+
+
+def _dolphin_get_profile(
+    session: requests.Session,
+    *,
+    local_api: str,
+    profile_id: str,
+    timeout: float = 8,
+) -> dict:
+    url = f"{dolphin_local_base(local_api)}/browser_profiles/{profile_id}"
+    try:
+        response = session.get(url, timeout=timeout)
+        data = response.json() if response.content else {}
+    except Exception:
+        return {}
+    if isinstance(data, dict):
+        nested = data.get("data")
+        if isinstance(nested, dict):
+            return nested
+        return data
+    return {}
 
 
 def _dolphin_stop_request(session: requests.Session, *, local_api: str, profile_id: str) -> None:
@@ -597,6 +636,60 @@ def probe_dolphin(local_api: str, token: str = "", timeout: float = 8.0) -> tupl
         return False, str(error)
 
 
+def octo_local_base(local_api: str) -> str:
+    base = str(local_api or "http://127.0.0.1:58888").rstrip("/")
+    return re.sub(r"/api/profiles(?:/start)?/?$", "", base, flags=re.IGNORECASE) or "http://127.0.0.1:58888"
+
+
+def check_octo_can_launch(uuid: str, local_api: str, *, command_template: str = "") -> tuple[bool, str]:
+    """Preflight: profile id + Local API. Does not start the browser."""
+    normalized = normalize_profile_id(uuid, BROWSER_OCTO)
+    if normalized == "—":
+        return False, "UUID не найден"
+    if str(command_template or "").strip():
+        return True, "запустится в Octo по шаблону команды"
+    try:
+        response = requests.get(f"{octo_local_base(local_api)}/api/profiles/active", timeout=8)
+        response.raise_for_status()
+        payload = response.json()
+        profiles = payload if isinstance(payload, list) else (payload.get("data") if isinstance(payload, dict) else [])
+        wanted = normalized.replace("-", "").lower()
+        for item in profiles or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("uuid") or "").replace("-", "").lower() != wanted:
+                continue
+            port = item.get("debug_port") or item.get("debugPort")
+            if port:
+                return True, f"уже запущено в Octo (port {port})"
+            return True, "уже запущено в Octo"
+        return True, "запустится в Octo — UUID найден, Local API OK"
+    except requests.RequestException as error:
+        return False, f"Octo API недоступен: {error}"
+
+
+def check_dolphin_can_launch(
+    profile_id: str,
+    *,
+    local_api: str,
+    token: str = "",
+    command_template: str = "",
+) -> tuple[bool, str]:
+    """Preflight: profile id + Local API. Does not start the browser."""
+    normalized = normalize_profile_id(profile_id, BROWSER_DOLPHIN)
+    if normalized == "—":
+        return False, "Dolphin ID не найден"
+    if str(command_template or "").strip():
+        return True, "запустится в Dolphin по шаблону команды"
+    ok, detail = probe_dolphin(local_api, token)
+    if not ok:
+        return False, f"Dolphin API недоступен: {detail}"
+    saved_id, endpoint = read_dolphin_cdp_env()
+    if saved_id == normalized and endpoint and dolphin_cdp_alive(endpoint):
+        return True, f"уже запущено в Dolphin (CDP {endpoint})"
+    return True, f"запустится в Dolphin — ID {normalized}, Local API OK"
+
+
 def browser_label(browser_type: str) -> str:
     return "Dolphin" if normalize_browser_type(browser_type) == BROWSER_DOLPHIN else "Octo"
 
@@ -671,14 +764,18 @@ def cdp_http_base(endpoint: str) -> str:
 
 def open_url_via_cdp(endpoint: str, url: str, *, timeout: float = 8.0) -> tuple[bool, str]:
     """Open a URL in a running Chromium profile via DevTools /json/new."""
+    from urllib.parse import quote
+
     base = cdp_http_base(endpoint)
     target = str(url or "").strip()
     if not base:
         return False, "Нет CDP endpoint"
     if not target:
         return False, "Пустой URL"
-    # Chrome expects the target URL after '?'; keep ':' '/' unescaped.
-    new_url = f"{base}/json/new?{target}"
+    # CRITICAL: raw '#' in /json/new?<url> is treated as fragment of the CDP
+    # request and strips the onboard token. Encode it (and other reserved chars).
+    encoded = quote(target, safe=":/?&=%+")
+    new_url = f"{base}/json/new?{encoded}"
     last_error = ""
     for method in ("PUT", "GET"):
         try:
@@ -740,6 +837,71 @@ def resolve_octo_cdp_endpoint(local_api: str, profile_uuid: str) -> tuple[str, s
         return "", f"Octo Local API недоступен: {error}"
 
 
+def resolve_dolphin_cdp_endpoint(
+    local_api: str,
+    profile_id: str,
+    token: str = "",
+) -> tuple[str, str]:
+    """Find a live CDP for an already-open Dolphin profile (memory, .env, Local API)."""
+    wanted = normalize_profile_id(profile_id, BROWSER_DOLPHIN)
+    if wanted == "—":
+        return "", "Нет Dolphin Profile ID"
+
+    def accept(endpoint: str) -> str:
+        value = str(endpoint or "").strip()
+        if value and dolphin_cdp_alive(value):
+            save_dolphin_cdp_env(wanted, value)
+            return value
+        return ""
+
+    live = accept(_DOLPHIN_CDP_BY_ID.get(wanted, ""))
+    if live:
+        return live, ""
+
+    saved_id, env_endpoint = read_dolphin_cdp_env()
+    saved_norm = normalize_profile_id(saved_id, BROWSER_DOLPHIN) if saved_id else "—"
+    if saved_norm == wanted:
+        live = accept(env_endpoint)
+        if live:
+            return live, ""
+
+    session = requests.Session()
+    if str(token or "").strip():
+        ensure_dolphin_auth(local_api, token, session=session)
+
+    profile = _dolphin_get_profile(session, local_api=local_api, profile_id=wanted)
+    live = accept(extract_dolphin_endpoint(profile))
+    if live:
+        return live, ""
+
+    try:
+        response, data = _dolphin_start_request(
+            session,
+            local_api=local_api or "http://127.0.0.1:3001/v1.0",
+            profile_id=wanted,
+            automation=True,
+            headless=False,
+            timeout=15,
+        )
+    except requests.RequestException as error:
+        return "", f"Dolphin API недоступен: {error}"
+
+    live = accept(extract_dolphin_endpoint(data))
+    if live:
+        return live, ""
+
+    detail = _dolphin_error_text(data, response)
+    if _dolphin_already_running(detail, data):
+        return "", (
+            "Профиль открыт в Dolphin, но Local API не отдал automation CDP.\n"
+            "Закройте его в Dolphin (Стоп) и откройте заново кнопкой «Открыть профиль»."
+        )
+    return "", (
+        "Консоль не открыта в Dolphin (нет живого CDP).\n"
+        "Сначала нажмите «Открыть профиль», затем повторите."
+    )
+
+
 def resolve_running_profile_cdp(
     *,
     browser_type: str,
@@ -748,17 +910,10 @@ def resolve_running_profile_cdp(
     dolphin_token: str = "",
     octo_local_api: str = "",
 ) -> tuple[str, str]:
-    """CDP for an already-open profile only — never starts the browser."""
+    """CDP for an already-open profile — never force-restarts the browser."""
     provider = normalize_browser_type(browser_type)
     if provider == BROWSER_DOLPHIN:
-        ok, detail = ensure_dolphin_attach_ready(profile_id)
-        if ok:
-            return detail, ""
-        # detail is the error message from ensure_dolphin_attach_ready
-        return "", (
-            "Консоль не открыта в Dolphin (нет живого CDP).\n"
-            "Сначала нажмите «Открыть профиль», затем «Открыть сайты»."
-        )
+        return resolve_dolphin_cdp_endpoint(dolphin_local_api, profile_id, dolphin_token)
     return resolve_octo_cdp_endpoint(octo_local_api, profile_id)
 
 
